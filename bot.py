@@ -111,10 +111,10 @@ class SkyFleetController:
         cost_r = int(DRONE_SPECS["RUNNER"]["cost"])
         cost_s = int(DRONE_SPECS["SCOUT"]["cost"])
 
-        # Target 20-30% of budget on HEAVY for >7.5kg orders & batching
+        # High-throughput budget allocation: ~15% HEAVY (for >7.5kg), ~45% RUNNER core, rest SCOUTs
         heavy_count = 0
         if budget >= cost_h + cost_s:
-            heavy_count = max(1, min(max_size, int(budget * 0.30 + EPS) // cost_h))
+            heavy_count = max(1, min(max_size, int(budget * 0.15 + EPS) // cost_h))
 
         # Guarantee at least 1 SCOUT (2 if recon zones exist on multi-hub or large-budget maps)
         min_scouts = 2 if (recon_zones and (len(hubs) >= 2 or budget >= 900)) else 1
@@ -123,27 +123,27 @@ class SkyFleetController:
         while min_scouts > 1 and (heavy_count * cost_h + min_scouts * cost_s > budget or heavy_count + min_scouts > max_size):
             min_scouts -= 1
 
+        runner_target = max(1, int(budget * 0.45 + EPS) // cost_r)
         rem_budget = budget - heavy_count * cost_h - min_scouts * cost_s
         rem_slots = max_size - heavy_count - min_scouts
 
         runner_count = 0
-        scout_count = min_scouts
-        while rem_slots > 0 and rem_budget >= cost_r:
+        while runner_count < runner_target and rem_slots > 0 and rem_budget >= cost_r:
             runner_count += 1
             rem_budget -= cost_r
             rem_slots -= 1
 
+        scout_count = min_scouts
         while rem_slots > 0 and rem_budget >= cost_s:
             scout_count += 1
             rem_budget -= cost_s
             rem_slots -= 1
 
-        # If we have leftover >= 50 and plenty of runners, swap 1 RUNNER for 2 SCOUTs if slots allow
-        if rem_slots >= 1 and rem_budget >= (2 * cost_s - cost_r) and runner_count >= 5:
-            runner_count -= 1
-            scout_count += 2
-            rem_budget -= (2 * cost_s - cost_r)
-            rem_slots -= 1
+        # Upgrade SCOUT -> RUNNER with leftover >= $30 while keeping >= 2 SCOUTs
+        while rem_budget >= (cost_r - cost_s) and scout_count > max(2, min_scouts):
+            scout_count -= 1
+            runner_count += 1
+            rem_budget -= (cost_r - cost_s)
 
         if heavy_count + runner_count + scout_count == 0:
             return None
@@ -444,10 +444,19 @@ class SkyFleetController:
         # Build candidate (cmd_x, cmd_y) points
         candidates: list[tuple[float, float]] = []
 
-        # 1. Wind-compensated direct aim (lands closer to target in strong wind)
-        comp_x = _clamp_coord(tx - WIND_DRIFT_FACTOR * wind_vx)
-        comp_y = _clamp_coord(ty - WIND_DRIFT_FACTOR * wind_vy)
+        # 1. Near-rim wind-compensated aim for delivery drops (saves distance both arriving and departing)
+        rim_r = max(0.0, arrival_radius - 3.0) if arrival_radius <= self.delivery_radius else 0.0
+        if rim_r > 0.0 and dist_goal > rim_r:
+            rim_ratio = (dist_goal - rim_r) / dist_goal
+            aim_tx = sx + (tx - sx) * rim_ratio
+            aim_ty = sy + (ty - sy) * rim_ratio
+        else:
+            aim_tx, aim_ty = tx, ty
+
+        comp_x = _clamp_coord(aim_tx - WIND_DRIFT_FACTOR * wind_vx)
+        comp_y = _clamp_coord(aim_ty - WIND_DRIFT_FACTOR * wind_vy)
         candidates.append((comp_x, comp_y))
+        candidates.append((_clamp_coord(tx - WIND_DRIFT_FACTOR * wind_vx), _clamp_coord(ty - WIND_DRIFT_FACTOR * wind_vy)))
         candidates.append((_clamp_coord(tx), _clamp_coord(ty)))
 
         # Fast path: if wind-compensated direct step is completely clean and straight line has no hazards
@@ -599,7 +608,7 @@ class SkyFleetController:
             cur_tick += eta
             total_bat += bat
             deliver_tick = cur_tick
-            if deliver_tick > int(o["expire_tick"]):
+            if deliver_tick > int(o["expire_tick"]) or deliver_tick >= self.max_ticks:
                 return 0.0, 9999, 1e9, False
             if o["priority"] in ("CRITICAL", "URGENT") and deliver_tick > int(o["deadline_tick"]):
                 sla_ok = False
@@ -609,6 +618,10 @@ class SkyFleetController:
             total_bat += 0.3 * (STORM_BATTERY_MULT if in_storm(o["x"], o["y"], storms) else 1.0)
             cur_w = max(0.0, cur_w - float(o["weight"]))
             cx, cy = float(o["x"]), float(o["y"])
+
+        # Near endgame: if final delivery finishes right before max_ticks, no return trip is needed
+        if cur_tick >= self.max_ticks - 1:
+            return total_score, (cur_tick - start_tick), total_bat, sla_ok
 
         # Add return to nearest powered hub after final drop
         _, ret_eta, ret_bat = self._best_return_hub(
@@ -679,6 +692,34 @@ class SkyFleetController:
         )
         return seq, sc, tk, bt, sla
 
+    def _class_fit_multiplier(
+        self,
+        dclass: str,
+        order: dict[str, Any],
+        has_heavy_orders: bool,
+        has_mid_orders: bool,
+    ) -> float:
+        """Specialization multiplier so HEAVY takes >7.5kg/batches and SCOUT/RUNNER take light urgent."""
+        w = float(order["weight"])
+        pri = order["priority"]
+        perish = bool(order.get("perishable", False))
+        if dclass == "HEAVY":
+            if w > 7.5:
+                return 2.10
+            if w > 4.0:
+                return 0.90 if has_heavy_orders else 1.15
+            # Light <=4kg: strongly discourage HEAVY from stealing light single orders
+            return 0.45 if (has_heavy_orders or has_mid_orders) else 0.80
+        if dclass == "RUNNER":
+            if w > 4.0:
+                return 1.55
+            return 1.05 if (pri in ("CRITICAL", "URGENT") or perish) else 0.95
+        # SCOUT (<= 4.0 kg only)
+        bonus = 1.35 if pri == "CRITICAL" else (1.20 if pri == "URGENT" else 1.05)
+        if perish:
+            bonus *= 1.15
+        return bonus
+
     def _build_hub_batch(
         self,
         drone: dict[str, Any],
@@ -691,74 +732,69 @@ class SkyFleetController:
         storms: list[dict[str, Any]],
         active_nfzs: list[dict[str, Any]],
         buffer: float,
-    ) -> list[dict[str, Any]]:
-        """Select best seed order at hub and greedily pack compatible orders."""
+        seed_order: dict[str, Any] | None = None,
+        has_heavy_orders: bool = False,
+        has_mid_orders: bool = False,
+        battery_override: float | None = None,
+        start_tick_override: int | None = None,
+    ) -> tuple[list[dict[str, Any]], float, int, float]:
+        """Select (or use given) seed order at hub and greedily pack compatible orders by marginal gain.
+
+        Returns (batch_orders, total_score, total_ticks, total_battery).
+        """
         max_payload = float(drone["max_payload"])
-        bat = float(drone["battery"])
+        bat = float(drone["battery"]) if battery_override is None else float(battery_override)
+        load_t = tick if start_tick_override is None else int(start_tick_override)
         dclass = drone["drone_class"]
 
-        # Score each single seed order
-        best_seed: dict[str, Any] | None = None
-        best_seed_metric = -1.0
-        best_seed_sla = False
-
-        for o in local_orders:
-            if float(o["weight"]) > max_payload - EPS:
-                continue
-            sc, tk, bt, sla = self._evaluate_route(
-                float(drone["x"]), float(drone["y"]), tick + 1, tick, [o],
-                drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
-            )
-            if sc <= 0.0 or bt + buffer > bat:
-                continue
-            # Class-weight fit bonus so HEAVY prefers heavy orders & SCOUT/RUNNER take light/fast
-            w = float(o["weight"])
-            fit = 1.0
-            if dclass == "HEAVY" and w > 7.5:
-                fit = 1.45
-            elif dclass == "HEAVY" and w <= 4.0:
-                fit = 0.72
-            elif dclass == "RUNNER" and 4.0 < w <= 7.5:
-                fit = 1.25
-            elif dclass == "SCOUT" and (o["priority"] == "CRITICAL" or o.get("perishable")):
-                fit = 1.20
-
-            # Urgency boost for orders approaching deadline
-            slack_left = max(1, int(o["deadline_tick"]) - tick)
-            urg_boost = 1.0 + (0.35 if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
-
-            # Chaining bonus if drop is near a powered hub with waiting orders
-            chain_bonus = 1.0
-            for h2 in hubs:
-                if h2.get("power_status") != "OUTAGE" and h2.get("waiting_orders", 0) > 0:
-                    if distance(o["x"], o["y"], h2["x"], h2["y"]) <= 220.0:
-                        chain_bonus = 1.12
-                        break
-
-            metric = (sc * fit * urg_boost * chain_bonus) / max(2.0, tk + 0.35 * bt)
-            if metric > best_seed_metric + EPS or (
-                abs(metric - best_seed_metric) <= EPS and best_seed is not None and o["id"] < best_seed["id"]
-            ):
-                best_seed_metric = metric
-                best_seed = o
-                best_seed_sla = sla
+        if seed_order is not None:
+            best_seed = seed_order
+        else:
+            best_seed = None
+            best_seed_metric = -1.0
+            for o in local_orders:
+                if float(o["weight"]) > max_payload - EPS:
+                    continue
+                sc, tk, bt, _ = self._evaluate_route(
+                    float(drone["x"]), float(drone["y"]), load_t + 1, load_t, [o],
+                    drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+                )
+                if sc <= 0.0 or bt + buffer > bat:
+                    continue
+                fit = self._class_fit_multiplier(dclass, o, has_heavy_orders, has_mid_orders)
+                slack_left = max(1, int(o["deadline_tick"]) - load_t)
+                urg_boost = 1.0 + (0.40 if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
+                chain_bonus = 1.0
+                for h2 in hubs:
+                    if h2.get("power_status") != "OUTAGE" and h2.get("waiting_orders", 0) > 0:
+                        if distance(o["x"], o["y"], h2["x"], h2["y"]) <= 240.0:
+                            chain_bonus = 1.12
+                            break
+                metric = (sc * fit * urg_boost * chain_bonus) / max(2.0, tk + 0.30 * bt)
+                if metric > best_seed_metric + EPS or (
+                    abs(metric - best_seed_metric) <= EPS and best_seed is not None and o["id"] < best_seed["id"]
+                ):
+                    best_seed_metric = metric
+                    best_seed = o
 
         if best_seed is None:
-            return []
+            return [], 0.0, 0, 0.0
 
         batch = [best_seed]
         batch_w = float(best_seed["weight"])
         _, cur_sc, cur_tk, cur_bt, cur_sla = self._best_drop_sequence(
-            float(drone["x"]), float(drone["y"]), tick + 1, tick, batch,
+            float(drone["x"]), float(drone["y"]), load_t + 1, load_t, batch,
             drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
         )
-        cur_rate = cur_sc / max(2.0, cur_tk + 0.30 * cur_bt)
+        if cur_sc <= 0.0 or cur_bt + buffer > bat:
+            return [], 0.0, 0, 0.0
 
-        # Greedily add up to 3 more compatible orders (max 4 per batch for exact TSP)
-        max_batch_len = 4 if dclass == "HEAVY" else (3 if dclass == "RUNNER" else 2)
+        base_rate = cur_sc / max(2.0, cur_tk + 0.25 * cur_bt)
+        max_batch_len = 5 if dclass == "HEAVY" else (3 if dclass == "RUNNER" else 2)
+
         while len(batch) < max_batch_len:
             best_add: dict[str, Any] | None = None
-            best_add_rate = cur_rate * 1.02  # must improve overall value rate
+            best_add_marginal = -1.0
             best_add_state = (cur_sc, cur_tk, cur_bt, cur_sla)
 
             for o in local_orders:
@@ -766,23 +802,30 @@ class SkyFleetController:
                     continue
                 if batch_w + float(o["weight"]) > max_payload - EPS:
                     continue
-                # Quick spatial filter: drop should be reasonably close to existing drops or hub
                 min_drop_d = min(distance(o["x"], o["y"], b["x"], b["y"]) for b in batch)
-                if min_drop_d > 420.0:
+                if min_drop_d > 720.0:
                     continue
                 trial = batch + [o]
                 _, sc, tk, bt, sla = self._best_drop_sequence(
-                    float(drone["x"]), float(drone["y"]), tick + 1, tick, trial,
+                    float(drone["x"]), float(drone["y"]), load_t + 1, load_t, trial,
                     drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
                 )
                 if sc <= cur_sc + EPS or bt + buffer > bat:
                     continue
-                # Do not sacrifice on-time SLA of existing CRITICAL/URGENT orders in batch
-                if cur_sla and not sla:
+                # Preserve on-time SLA for CRITICAL/URGENT already in batch
+                if cur_sla and not sla and o["priority"] == "STANDARD":
                     continue
-                rate = sc / max(2.0, tk + 0.30 * bt)
-                if rate > best_add_rate:
-                    best_add_rate = rate
+                delta_sc = sc - cur_sc
+                delta_tk = max(1.0, float(tk - cur_tk))
+                delta_bt = max(0.0, bt - cur_bt)
+                marginal_rate = delta_sc / (delta_tk + 0.20 * delta_bt)
+                # Accept if marginal gain/tick is worthwhile (or cheap piggyback detour)
+                min_thresh = 0.06 * base_rate if delta_tk <= 16.0 else 0.14 * base_rate
+                if marginal_rate >= min_thresh and (
+                    marginal_rate > best_add_marginal + EPS
+                    or (abs(marginal_rate - best_add_marginal) <= EPS and best_add is not None and o["id"] < best_add["id"])
+                ):
+                    best_add_marginal = marginal_rate
                     best_add = o
                     best_add_state = (sc, tk, bt, sla)
 
@@ -791,9 +834,8 @@ class SkyFleetController:
             batch.append(best_add)
             batch_w += float(best_add["weight"])
             cur_sc, cur_tk, cur_bt, cur_sla = best_add_state
-            cur_rate = best_add_rate
 
-        return batch
+        return batch, cur_sc, cur_tk, cur_bt
 
     # ------------------------------------------------------------------
     # Main Decision Loop
@@ -899,7 +941,12 @@ class SkyFleetController:
                     float(drone["x"]), float(drone["y"]), drone, rem_w,
                     hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
                 )
-                if float(drone["battery"]) > deliv_drain + 0.5 and (at_h is not None or float(drone["battery"]) - deliv_drain >= ret_after + buf * 0.65):
+                endgame_final = tick >= self.max_ticks - 2
+                if float(drone["battery"]) > deliv_drain + 0.5 and (
+                    at_h is not None
+                    or endgame_final
+                    or float(drone["battery"]) - deliv_drain >= ret_after + buf * 0.65
+                ):
                     actions_by_drone[did] = {
                         "type": "DELIVER",
                         "drone_id": did,
@@ -926,38 +973,70 @@ class SkyFleetController:
                 hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
             )
 
+            endgame_no_ret = tick + eta_drop >= self.max_ticks - 2
+            needed_bat_drop = (bat_drop + 3.0) if endgame_no_ret else (bat_drop + 0.5 + ret_after_drop + buf)
             can_finish_drop = (
                 tick + eta_drop <= int(next_drop["expire_tick"])
-                and float(drone["battery"]) >= bat_drop + 0.5 + ret_after_drop + buf
+                and tick + eta_drop < self.max_ticks
+                and float(drone["battery"]) >= needed_bat_drop
             )
             if can_finish_drop:
                 issue_move_or_rtb(
                     drone, float(next_drop["x"]), float(next_drop["y"]),
                     label=f"drop_{next_drop['id'][-3:]}",
                     arrival_radius=self.delivery_radius - 2.0,
-                    is_rtb=False,
+                    is_rtb=endgame_no_ret,
                 )
             else:
-                # Return to nearest powered hub to charge (keep cargo if still valid, or unload if expired)
-                rtb_hub, _, _ = self._best_return_hub(
-                    float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
-                    hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
-                )
-                if rtb_hub is not None:
-                    if at_h is not None and at_h["id"] == rtb_hub["id"]:
-                        if self._hub_powered_for_arrival(at_h, 0):
-                            hub_charge_load[at_h["id"]] += 1
-                            actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": at_h["id"], "debug_label": "chg_cargo"}
-                        else:
-                            actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "wait_pwr"}
-                    else:
-                        hub_charge_load[rtb_hub["id"]] += 1
-                        issue_move_or_rtb(
-                            drone, float(rtb_hub["x"]), float(rtb_hub["y"]),
-                            label=f"rtb_{rtb_hub['id']}",
-                            arrival_radius=self.hub_dock_radius - 2.0,
-                            is_rtb=True,
+                # Return to nearest powered hub to charge — or if already well-charged at a hub,
+                # advance to a powered pit-stop hub closer to next_drop!
+                pit_hub: dict[str, Any] | None = None
+                if at_h is not None and float(drone["battery"]) >= 0.75 * float(drone["max_battery"]):
+                    cur_d_drop = distance(at_h["x"], at_h["y"], next_drop["x"], next_drop["y"])
+                    best_pit_d = cur_d_drop - 150.0
+                    for h_cand in hubs:
+                        if h_cand["id"] == at_h["id"]:
+                            continue
+                        d_h_drop = distance(h_cand["x"], h_cand["y"], next_drop["x"], next_drop["y"])
+                        if d_h_drop >= best_pit_d:
+                            continue
+                        eta_p, bat_p = self._estimate_travel(
+                            float(drone["x"]), float(drone["y"]), h_cand["x"], h_cand["y"],
+                            drone, float(drone["payload_weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                            arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
                         )
+                        if self._hub_powered_for_arrival(h_cand, eta_p) and float(drone["battery"]) >= bat_p + buf * 0.75:
+                            best_pit_d = d_h_drop
+                            pit_hub = h_cand
+
+                if pit_hub is not None:
+                    hub_charge_load[pit_hub["id"]] += 1
+                    issue_move_or_rtb(
+                        drone, float(pit_hub["x"]), float(pit_hub["y"]),
+                        label=f"pit_{pit_hub['id']}",
+                        arrival_radius=self.hub_dock_radius - 2.0,
+                        is_rtb=True,
+                    )
+                else:
+                    rtb_hub, _, _ = self._best_return_hub(
+                        float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
+                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                    )
+                    if rtb_hub is not None:
+                        if at_h is not None and at_h["id"] == rtb_hub["id"]:
+                            if self._hub_powered_for_arrival(at_h, 0):
+                                hub_charge_load[at_h["id"]] += 1
+                                actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": at_h["id"], "debug_label": "chg_cargo"}
+                            else:
+                                actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "wait_pwr"}
+                        else:
+                            hub_charge_load[rtb_hub["id"]] += 1
+                            issue_move_or_rtb(
+                                drone, float(rtb_hub["x"]), float(rtb_hub["y"]),
+                                label=f"rtb_{rtb_hub['id']}",
+                                arrival_radius=self.hub_dock_radius - 2.0,
+                                is_rtb=True,
+                            )
 
         # --------------------------------------------------------------
         # Phase 2: Recon Zone Edge-Sweeping
@@ -1016,50 +1095,82 @@ class SkyFleetController:
                 )
 
         # --------------------------------------------------------------
-        # Phase 3: Docked Empty Drones -> Multi-Order Batch LOAD or CHARGE
+        # Phase 3: Global Matching for Docked & Free Drones (LOAD / SEEK)
         # --------------------------------------------------------------
         orders_by_hub: dict[str, list[dict[str, Any]]] = {h["id"]: [] for h in hubs}
         for o in available_orders:
             if o["hub_id"] in orders_by_hub:
                 orders_by_hub[o["hub_id"]].append(o)
 
-        for drone in drones:
-            if drone["crashed"] or drone["id"] in actions_by_drone:
-                continue
+        has_heavy_orders = any(float(o["weight"]) > 7.5 for o in available_orders)
+        has_mid_orders = any(4.0 < float(o["weight"]) <= 7.5 for o in available_orders)
+
+        free_drones = [
+            d for d in drones
+            if not d["crashed"] and d["id"] not in actions_by_drone
+        ]
+        drone_by_id = {d["id"]: d for d in drones}
+
+        # Step 3A: Globally match docked drones to local hub seed orders (so SCOUT/RUNNER get light CRITICAL
+        # and HEAVY gets >7.5kg or multi-order batches rather than stealing in list order!)
+        docked_pairs: list[tuple[float, str, str, str]] = []
+        docked_hub_map: dict[str, dict[str, Any]] = {}
+        for drone in free_drones:
             at_h = docked_hub(drone)
             if at_h is None:
                 continue
             did = drone["id"]
+            docked_hub_map[did] = at_h
+            max_payload = float(drone["max_payload"])
+            bat = float(drone["battery"])
             buf = self._safety_buffer(drone, wind_vx, wind_vy)
-            local = [o for o in orders_by_hub.get(at_h["id"], []) if o["id"] not in claimed_orders]
-
-            # If battery is very low (<38%) and hub has power, charge before departing unless urgent local fits easily
-            if local:
-                batch = self._build_hub_batch(
-                    drone, at_h, local, tick, hubs, wind_vx, wind_vy, storms, active_nfzs, buf
-                )
-                if batch:
-                    for o in batch:
-                        claimed_orders.add(o["id"])
-                    actions_by_drone[did] = {
-                        "type": "LOAD",
-                        "drone_id": did,
-                        "hub_id": at_h["id"],
-                        "order_ids": [o["id"] for o in batch],
-                        "debug_label": f"ld{len(batch)}_{batch[0]['priority'][:3]}",
-                    }
+            dclass = drone["drone_class"]
+            for o in orders_by_hub.get(at_h["id"], []):
+                if o["id"] in claimed_orders or float(o["weight"]) > max_payload - EPS:
                     continue
+                sc, tk, bt, _ = self._evaluate_route(
+                    float(drone["x"]), float(drone["y"]), tick + 1, tick, [o],
+                    drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+                )
+                if sc <= 0.0 or bt + buf > bat:
+                    continue
+                fit = self._class_fit_multiplier(dclass, o, has_heavy_orders, has_mid_orders)
+                slack_left = max(1, int(o["deadline_tick"]) - tick)
+                urg_boost = 1.0 + (0.40 if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
+                chain_bonus = 1.0
+                for h2 in hubs:
+                    if h2.get("power_status") != "OUTAGE" and h2.get("waiting_orders", 0) > 0:
+                        if distance(o["x"], o["y"], h2["x"], h2["y"]) <= 240.0:
+                            chain_bonus = 1.12
+                            break
+                metric = (sc * fit * urg_boost * chain_bonus) / max(2.0, tk + 0.25 * bt)
+                docked_pairs.append((metric, did, o["id"], at_h["id"]))
 
-            # If docked at a powered hub and below 90% battery, charge if we couldn't load anything locally
-            if self._hub_powered_for_arrival(at_h, 0) and float(drone["battery"]) < 0.72 * float(drone["max_battery"]):
-                hub_charge_load[at_h["id"]] += 1
-                actions_by_drone[did] = {
-                    "type": "CHARGE",
-                    "drone_id": did,
-                    "hub_id": at_h["id"],
-                    "debug_label": "chg_low",
-                }
+        docked_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+        for _, did, oid, hid in docked_pairs:
+            if did in actions_by_drone or oid in claimed_orders:
                 continue
+            drone = drone_by_id[did]
+            at_h = docked_hub_map[did]
+            buf = self._safety_buffer(drone, wind_vx, wind_vy)
+            local = [o for o in orders_by_hub.get(hid, []) if o["id"] not in claimed_orders]
+            seed_o = order_map.get(oid)
+            if seed_o is None or seed_o["id"] in claimed_orders:
+                continue
+            batch, cur_sc, cur_tk, cur_bt = self._build_hub_batch(
+                drone, at_h, local, tick, hubs, wind_vx, wind_vy, storms, active_nfzs, buf,
+                seed_order=seed_o, has_heavy_orders=has_heavy_orders, has_mid_orders=has_mid_orders,
+            )
+            if batch:
+                for bo in batch:
+                    claimed_orders.add(bo["id"])
+                actions_by_drone[did] = {
+                    "type": "LOAD",
+                    "drone_id": did,
+                    "hub_id": hid,
+                    "order_ids": [bo["id"] for bo in batch],
+                    "debug_label": f"ld{len(batch)}_{batch[0]['priority'][:3]}",
+                }
 
         # --------------------------------------------------------------
         # Phase 4: Global Matching for Remaining Free Drones -> Seek Orders/Hubs
@@ -1116,32 +1227,23 @@ class SkyFleetController:
                         continue
                     deficit = needed_at_hub - rem_bat_at_hub
                     charge_ticks = math.ceil(deficit / self.charge_rate)
-                    if rem_bat_at_hub + charge_ticks * self.charge_rate > float(drone["max_battery"]) + EPS:
-                        # Even full battery cannot complete this order safely
-                        if float(drone["max_battery"]) < needed_at_hub:
-                            continue
+                    if float(drone["max_battery"]) < needed_at_hub:
+                        continue
 
                 deliver_t = load_t + charge_ticks + 1 + eta_drop
                 sc = _expected_order_score(o, load_t + charge_ticks, deliver_t)
                 if sc <= 0.0:
                     continue
 
-                w = float(o["weight"])
-                fit = 1.0
-                if dclass == "HEAVY" and w > 7.5:
-                    fit = 1.40
-                elif dclass == "HEAVY" and w <= 4.0:
-                    fit = 0.72
-                elif dclass == "RUNNER" and 4.0 < w <= 7.5:
-                    fit = 1.20
-
+                fit = self._class_fit_multiplier(dclass, o, has_heavy_orders, has_mid_orders)
+                at_cur_h = docked_hub(drone)
+                stay_bonus = 1.15 if (at_cur_h is not None and at_cur_h["id"] == hid) else 1.0
                 total_t = max(2.0, eta_h + charge_ticks + 1 + eta_drop)
-                metric = (sc * fit) / (total_t + 0.25 * (bat_h + bat_drop))
+                metric = (sc * fit * stay_bonus) / (total_t + 0.25 * (bat_h + bat_drop))
                 pair_candidates.append((metric, did, o["id"], hid))
 
         pair_candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
         assigned_free: set[str] = set()
-        drone_by_id = {d["id"]: d for d in drones}
 
         for _, did, oid, hid in pair_candidates:
             if did in assigned_free or oid in claimed_orders:
@@ -1150,9 +1252,8 @@ class SkyFleetController:
             h = hub_map[hid]
             at_h = docked_hub(drone)
             if at_h is not None and at_h["id"] == hid:
-                # Already at this hub but couldn't load in Phase 3 -> needs charge first
+                # Already at this hub but needs charge for this specific order -> charge-to-mission (don't lock order!)
                 if self._hub_powered_for_arrival(h, 0) and float(drone["battery"]) < float(drone["max_battery"]) - EPS:
-                    claimed_orders.add(oid)
                     assigned_free.add(did)
                     hub_charge_load[hid] += 1
                     actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": hid, "debug_label": "chg_ord"}
@@ -1199,16 +1300,45 @@ class SkyFleetController:
                 else:
                     actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "ready"}
             else:
-                # Never hover idle airborne: RTB to best powered hub
-                rtb_hub, _, _ = self._best_return_hub(
-                    float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
-                    hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
-                )
-                if rtb_hub is not None:
-                    hub_charge_load[rtb_hub["id"]] += 1
+                # Never hover idle airborne: chain to best powered hub (avoiding storm crossings)
+                best_chain_hub: dict[str, Any] | None = None
+                best_chain_val = -1e9
+                buf = self._safety_buffer(drone, wind_vx, wind_vy)
+                bat = float(drone["battery"])
+                max_p = float(drone["max_payload"])
+                for h in hubs:
+                    eta_h, bat_h = self._estimate_travel(
+                        float(drone["x"]), float(drone["y"]), h["x"], h["y"],
+                        drone, float(drone["payload_weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                        arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
+                    )
+                    if bat < bat_h + buf * 0.7:
+                        continue
+                    powered = self._hub_powered_for_arrival(h, eta_h)
+                    if not powered:
+                        continue
+                    compat_val = sum(
+                        PRIORITY_WEIGHTS.get(o["priority"], 1.0)
+                        for o in orders_by_hub.get(h["id"], [])
+                        if o["id"] not in claimed_orders and float(o["weight"]) <= max_p - EPS
+                    )
+                    pad_slack = max(0, int(h["charge_pads"]) - hub_charge_load[h["id"]])
+                    storm_pen = 45.0 if intersects_storm(drone["x"], drone["y"], h["x"], h["y"], storms) else 0.0
+                    val = compat_val * 5.0 + (8.0 if pad_slack > 0 else 0.0) - bat_h * 1.8 - eta_h * 1.4 - storm_pen
+                    if val > best_chain_val:
+                        best_chain_val = val
+                        best_chain_hub = h
+
+                if best_chain_hub is None:
+                    best_chain_hub, _, _ = self._best_return_hub(
+                        float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
+                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                    )
+                if best_chain_hub is not None:
+                    hub_charge_load[best_chain_hub["id"]] += 1
                     issue_move_or_rtb(
-                        drone, float(rtb_hub["x"]), float(rtb_hub["y"]),
-                        label=f"rtb_{rtb_hub['id']}",
+                        drone, float(best_chain_hub["x"]), float(best_chain_hub["y"]),
+                        label=f"rtb_{best_chain_hub['id']}",
                         arrival_radius=self.hub_dock_radius - 2.0,
                         is_rtb=True,
                     )
@@ -1285,6 +1415,24 @@ class SkyFleetController:
                     clean.append({"type": "LOAD", "drone_id": did, "hub_id": hid, "order_ids": valid_oids, "debug_label": label})
                 else:
                     clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_ld0"})
+
+            elif atype == "UNLOAD":
+                hid = act.get("hub_id")
+                h = hub_map.get(hid) if isinstance(hid, str) else None
+                if h is None or distance(drone["x"], drone["y"], h["x"], h["y"]) > self.hub_dock_radius - 0.05:
+                    clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_uld"})
+                    continue
+                valid_oids = [
+                    oid for oid in act.get("order_ids", [])
+                    if isinstance(oid, str)
+                    and oid in drone["cargo"]
+                    and oid in order_map
+                    and order_map[oid]["status"] == "LOADED"
+                ]
+                if valid_oids:
+                    clean.append({"type": "UNLOAD", "drone_id": did, "hub_id": hid, "order_ids": valid_oids, "debug_label": label})
+                else:
+                    clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_uld0"})
 
             elif atype == "CHARGE":
                 hid = act.get("hub_id")
