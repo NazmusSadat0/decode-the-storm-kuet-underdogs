@@ -103,6 +103,7 @@ class SkyFleetController:
         self.rim_hub = self.hub_dock_radius - 0.8
         self.buf_scale = 0.75
         self.relay_mode = "hybrid"  # "none" | "unload" | "pitstop" | "hybrid"
+        self.endgame_win = 26
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
         """Draft a high-throughput fleet ordered HEAVY -> RUNNER -> SCOUT."""
@@ -677,14 +678,19 @@ class SkyFleetController:
             cur_w = max(0.0, cur_w - float(o["weight"]))
             cx, cy = float(o["x"]), float(o["y"])
 
-        # Near endgame: if final delivery finishes right before max_ticks, no return trip is needed
-        if cur_tick >= self.max_ticks - 1:
+        # Near endgame: after final delivery, drone only needs enough battery to survive until max_ticks
+        rem_after = max(0, self.max_ticks - cur_tick)
+        if rem_after <= 1:
             return total_score, (cur_tick - start_tick), total_bat, sla_ok
 
-        # Add return to nearest powered hub after final drop
+        # Add return to nearest powered hub after final drop (or endgame hover survival if cheaper)
         _, ret_eta, ret_bat = self._best_return_hub(
             cx, cy, drone, 0.0, hubs, wind_vx, wind_vy, storms, active_nfzs, require_power=True
         )
+        if cur_tick >= self.max_ticks - self.endgame_win and not in_nfz(cx, cy, active_nfzs) and not in_storm(cx, cy, storms):
+            survive_bat = rem_after * HOVER_DRAIN * STORM_BATTERY_MULT + 6.0
+            if survive_bat < ret_bat:
+                return total_score, (cur_tick - start_tick), total_bat + survive_bat, sla_ok
         total_bat += ret_bat
         total_ticks = (cur_tick - start_tick) + ret_eta
         return total_score, total_ticks, total_bat, sla_ok
@@ -883,7 +889,7 @@ class SkyFleetController:
                     (dclass == "HEAVY" and any(float(b["weight"]) > 7.5 for b in batch) and float(o["weight"]) <= 7.5)
                     or (dclass == "RUNNER" and float(o["weight"]) <= 3.7)
                 ) and delta_tk <= 10.0
-                min_thresh = 0.0 if is_mixed_piggyback else (0.06 * base_rate if delta_tk <= 16.0 else 0.14 * base_rate)
+                min_thresh = 0.0 if (delta_tk <= 14.0 or is_mixed_piggyback) else 0.04 * base_rate
                 if marginal_rate >= min_thresh and (
                     marginal_rate > best_add_marginal + EPS
                     or (abs(marginal_rate - best_add_marginal) <= EPS and best_add is not None and o["id"] < best_add["id"])
@@ -950,7 +956,11 @@ class SkyFleetController:
                     nx, ny, drone, float(drone["payload_weight"]), hubs,
                     wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
                 )
-                if float(drone["battery"]) - step_drain < ret_after + buf:
+                req_after = ret_after + buf
+                if tick >= self.max_ticks - self.endgame_win and not in_nfz(nx, ny, active_nfzs) and not in_storm(nx, ny, storms):
+                    rem_after = max(0, self.max_ticks - (tick + 1))
+                    req_after = min(req_after, rem_after * HOVER_DRAIN * STORM_BATTERY_MULT + 6.5)
+                if float(drone["battery"]) - step_drain < req_after:
                     # Abort mission and RTB immediately
                     rtb_hub, _, _ = self._best_return_hub(
                         float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
@@ -1062,10 +1072,16 @@ class SkyFleetController:
                     float(drone["x"]), float(drone["y"]), drone, rem_w,
                     hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
                 )
-                endgame_final = tick >= self.max_ticks - 2
+                endgame_survive_ok = (
+                    tick >= self.max_ticks - self.endgame_win
+                    and not in_nfz(drone["x"], drone["y"], active_nfzs)
+                    and not in_storm(drone["x"], drone["y"], storms)
+                    and float(drone["battery"]) - deliv_drain >= max(0, self.max_ticks - (tick + 1)) * HOVER_DRAIN * STORM_BATTERY_MULT + 6.0
+                )
                 if float(drone["battery"]) > deliv_drain + 0.5 and (
                     at_h is not None
-                    or endgame_final
+                    or tick >= self.max_ticks - 2
+                    or endgame_survive_ok
                     or float(drone["battery"]) - deliv_drain >= ret_after + buf * 0.65
                 ):
                     actions_by_drone[did] = {
@@ -1094,11 +1110,21 @@ class SkyFleetController:
                 hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
             )
 
-            endgame_no_ret = tick + eta_drop >= self.max_ticks - 2
-            needed_bat_drop = (bat_drop + 3.0) if endgame_no_ret else (bat_drop + 0.5 + ret_after_drop + buf)
+            deliv_tick_est = tick + eta_drop
+            rem_after_drop = max(0, self.max_ticks - (deliv_tick_est + 1))
+            endgame_no_ret = (
+                deliv_tick_est >= self.max_ticks - self.endgame_win
+                and not in_nfz(next_drop["x"], next_drop["y"], active_nfzs)
+                and not in_storm(next_drop["x"], next_drop["y"], storms)
+            )
+            if endgame_no_ret:
+                tail_bat = min(ret_after_drop + buf, rem_after_drop * HOVER_DRAIN * STORM_BATTERY_MULT + 6.5)
+            else:
+                tail_bat = ret_after_drop + buf
+            needed_bat_drop = bat_drop + 0.5 + tail_bat
             can_finish_drop = (
-                tick + eta_drop <= int(next_drop["expire_tick"])
-                and tick + eta_drop < self.max_ticks
+                deliv_tick_est <= int(next_drop["expire_tick"])
+                and deliv_tick_est < self.max_ticks
                 and float(drone["battery"]) >= needed_bat_drop
             )
             if can_finish_drop:
@@ -1106,7 +1132,7 @@ class SkyFleetController:
                     drone, float(next_drop["x"]), float(next_drop["y"]),
                     label=f"drop_{next_drop['id'][-3:]}",
                     arrival_radius=self.delivery_radius - 2.0,
-                    is_rtb=endgame_no_ret,
+                    is_rtb=False,
                 )
             else:
                 # Return to nearest powered hub to charge — or if already well-charged at a hub,
@@ -1582,7 +1608,20 @@ class SkyFleetController:
                 else:
                     actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "ready"}
             else:
-                # Never hover idle airborne: chain to best powered hub (avoiding storm crossings)
+                # Near endgame: if airborne empty drone has no mission and cannot complete another order,
+                # hover safely at 0.6/tick instead of burning 3.0/tick flying empty to a hub (boosts Eff!)
+                rem_t = max(0, self.max_ticks - tick)
+                if (
+                    tick >= self.max_ticks - 18
+                    and not drone["cargo"]
+                    and not any(math.hypot(drone["x"] - z["x"], drone["y"] - z["y"]) <= z["radius"] + 5.0 for z in no_fly_zones)
+                    and not in_storm(drone["x"], drone["y"], storms)
+                    and float(drone["battery"]) >= rem_t * HOVER_DRAIN * STORM_BATTERY_MULT + 6.0
+                ):
+                    actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "end_hov"}
+                    continue
+
+                # Never hover idle airborne mid-game: chain to best powered hub (avoiding storm crossings)
                 best_chain_hub: dict[str, Any] | None = None
                 best_chain_val = -1e9
                 buf = self._safety_buffer(drone, wind_vx, wind_vy)
