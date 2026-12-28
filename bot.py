@@ -136,9 +136,9 @@ class SkyFleetController:
         self.stay_bonus_val = 1.15
         self.heavy_fit = 2.10
         self.runner_fit = 1.55
-        self.pad_queue_pen = 3.5
+        self.pad_queue_pen = 5.5
         self.chain_demand_w = 5.0
-        self.reserve_chg_ticks = 3
+        self.reserve_chg_ticks = 2
         self.seek_ret_w = 0.0
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
@@ -1731,7 +1731,17 @@ class SkyFleetController:
                 if powered_here and float(drone["battery"]) < float(drone["max_battery"]) - EPS:
                     hub_charge_load[at_h["id"]] += 1
                     actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": at_h["id"], "debug_label": "top_up"}
-                elif not powered_here and float(drone["battery"]) < 0.65 * float(drone["max_battery"]):
+                elif not powered_here and (
+                    float(drone["battery"]) < 0.65 * float(drone["max_battery"])
+                    or (
+                        tick < self.max_ticks - 22
+                        and float(drone["battery"]) >= 0.50 * float(drone["max_battery"])
+                        and not any(
+                            o["id"] not in claimed_orders and float(o["weight"]) <= float(drone["max_payload"]) - EPS
+                            for o in orders_by_hub.get(at_h["id"], [])
+                        )
+                    )
+                ):
                     # Relocate from outage/imminent-blackout hub to a powered hub if reachable
                     alt_hub, _, alt_cost = self._best_return_hub(
                         float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]), hubs,
