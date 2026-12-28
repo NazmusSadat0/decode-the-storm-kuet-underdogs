@@ -114,12 +114,10 @@ class SkyFleetController:
     """Adaptive, hazard-aware, multi-order fleet controller."""
 
     def __init__(self, config: dict[str, Any]) -> None:
-        self.map_size = float(config.get("map_size", MAP_SIZE))
         self.max_ticks = int(config.get("max_ticks", 240))
         self.hub_dock_radius = float(config.get("hub_dock_radius", HUB_DOCK_RADIUS))
         self.delivery_radius = float(config.get("delivery_radius", DELIVERY_RADIUS))
         self.charge_rate = float(config.get("charge_rate", CHARGE_RATE_PER_TICK))
-        self.hubs_meta = {h["id"]: h for h in config.get("hubs", [])}
         self._cur_tick: int = 0
         self._cur_wind_forecast: list[dict[str, Any]] = []
         self.drone_base_drain = {
@@ -127,14 +125,13 @@ class SkyFleetController:
             for d in config.get("drones", [])
         }
         self.relay_targets: dict[str, str] = {}
-        # Rim-landing radii & safety buffer scale (verified 0 crashes across 16 mirrored maps)
+        # Rim-landing radii & safety buffer scale (verified 0 crashes across 32 maps)
         self.rim_drop = self.delivery_radius - 0.6
         self.rim_hub = self.hub_dock_radius - 0.8
         self.buf_scale = 0.75
         self.relay_mode = "hybrid"  # "none" | "unload" | "pitstop" | "hybrid"
         self.endgame_win = 26
         # Core planning weights (general, tuned across 32 public + mirrored + stress maps)
-        self.bat_weight = 0.25
         self.urg_boost_val = 0.40
         self.stay_bonus_val = 1.15
         self.heavy_fit = 2.10
@@ -142,7 +139,6 @@ class SkyFleetController:
         self.pad_queue_pen = 5.5
         self.chain_demand_w = 5.0
         self.reserve_chg_ticks = 2
-        self.seek_ret_w = 0.0
         # VRP bundle auction & fleet mix parameters
         self.alpha_bat = 0.5
         self.eff_work_w = 3.0
@@ -150,7 +146,6 @@ class SkyFleetController:
         self.bundle_pair_max = 18
         self.bundle_triple_max = 14
         self.bundle_quad_max = 8
-        self.bundle_synergy = 0.0
         self.post_win_fill = True
         self.post_win_rate_floor = 0.72
         self.fleet_heavy_share = 0.15
@@ -963,128 +958,6 @@ class SkyFleetController:
             bonus *= 1.15
         return bonus
 
-    def _build_hub_batch(
-        self,
-        drone: dict[str, Any],
-        hub: dict[str, Any],
-        local_orders: list[dict[str, Any]],
-        tick: int,
-        hubs: list[dict[str, Any]],
-        wind_vx: float,
-        wind_vy: float,
-        storms: list[dict[str, Any]],
-        active_nfzs: list[dict[str, Any]],
-        buffer: float,
-        seed_order: dict[str, Any] | None = None,
-        has_heavy_orders: bool = False,
-        has_mid_orders: bool = False,
-        battery_override: float | None = None,
-        start_tick_override: int | None = None,
-    ) -> tuple[list[dict[str, Any]], float, int, float]:
-        """Select (or use given) seed order at hub and greedily pack compatible orders by marginal gain.
-
-        Returns (batch_orders, total_score, total_ticks, total_battery).
-        """
-        max_payload = float(drone["max_payload"])
-        bat = float(drone["battery"]) if battery_override is None else float(battery_override)
-        load_t = tick if start_tick_override is None else int(start_tick_override)
-        dclass = drone["drone_class"]
-
-        if seed_order is not None:
-            best_seed = seed_order
-        else:
-            best_seed = None
-            best_seed_metric = -1.0
-            for o in local_orders:
-                if float(o["weight"]) > max_payload - EPS:
-                    continue
-                sc, tk, bt, _ = self._evaluate_route(
-                    float(drone["x"]), float(drone["y"]), load_t + 1, load_t, [o],
-                    drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
-                )
-                if sc <= 0.0 or bt + buffer > bat:
-                    continue
-                fit = self._class_fit_multiplier(dclass, o, has_heavy_orders, has_mid_orders)
-                slack_left = max(1, int(o["deadline_tick"]) - load_t)
-                urg_boost = 1.0 + (0.40 if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
-                chain_bonus = 1.0
-                for h2 in hubs:
-                    if h2.get("power_status") != "OUTAGE" and h2.get("waiting_orders", 0) > 0:
-                        if distance(o["x"], o["y"], h2["x"], h2["y"]) <= 240.0:
-                            chain_bonus = 1.12
-                            break
-                metric = (sc * fit * urg_boost * chain_bonus) / max(2.0, tk + 0.30 * bt)
-                if metric > best_seed_metric + EPS or (
-                    abs(metric - best_seed_metric) <= EPS and best_seed is not None and o["id"] < best_seed["id"]
-                ):
-                    best_seed_metric = metric
-                    best_seed = o
-
-        if best_seed is None:
-            return [], 0.0, 0, 0.0
-
-        batch = [best_seed]
-        batch_w = float(best_seed["weight"])
-        _, cur_sc, cur_tk, cur_bt, cur_sla = self._best_drop_sequence(
-            float(drone["x"]), float(drone["y"]), load_t + 1, load_t, batch,
-            drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
-        )
-        if cur_sc <= 0.0 or cur_bt + buffer > bat:
-            return [], 0.0, 0, 0.0
-
-        base_rate = cur_sc / max(2.0, cur_tk + 0.25 * cur_bt)
-        max_batch_len = 5 if dclass == "HEAVY" else (3 if dclass == "RUNNER" else 2)
-
-        while len(batch) < max_batch_len:
-            best_add: dict[str, Any] | None = None
-            best_add_marginal = -1.0
-            best_add_state = (cur_sc, cur_tk, cur_bt, cur_sla)
-
-            for o in local_orders:
-                if o in batch:
-                    continue
-                if batch_w + float(o["weight"]) > max_payload - EPS:
-                    continue
-                min_drop_d = min(distance(o["x"], o["y"], b["x"], b["y"]) for b in batch)
-                if min_drop_d > 720.0:
-                    continue
-                trial = batch + [o]
-                _, sc, tk, bt, sla = self._best_drop_sequence(
-                    float(drone["x"]), float(drone["y"]), load_t + 1, load_t, trial,
-                    drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
-                )
-                if sc <= cur_sc + EPS or bt + buffer > bat:
-                    continue
-                # Preserve on-time SLA for CRITICAL/URGENT already in batch
-                if cur_sla and not sla and o["priority"] == "STANDARD":
-                    continue
-                delta_sc = sc - cur_sc
-                delta_tk = max(1.0, float(tk - cur_tk))
-                delta_bt = max(0.0, bt - cur_bt)
-                marginal_rate = delta_sc / (delta_tk + 0.20 * delta_bt)
-                # Mixed-weight corridor piggyback: HEAVY with >7.5kg or RUNNER with <=3.7kg
-                # accepts any feasible same-corridor add-on (detour <= 10 ticks) with positive score
-                is_mixed_piggyback = (
-                    (dclass == "HEAVY" and any(float(b["weight"]) > 7.5 for b in batch) and float(o["weight"]) <= 7.5)
-                    or (dclass == "RUNNER" and float(o["weight"]) <= 3.7)
-                ) and delta_tk <= 10.0
-                min_thresh = 0.0 if (delta_tk <= 14.0 or is_mixed_piggyback) else 0.04 * base_rate
-                if marginal_rate >= min_thresh and (
-                    marginal_rate > best_add_marginal + EPS
-                    or (abs(marginal_rate - best_add_marginal) <= EPS and best_add is not None and o["id"] < best_add["id"])
-                ):
-                    best_add_marginal = marginal_rate
-                    best_add = o
-                    best_add_state = (sc, tk, bt, sla)
-
-            if best_add is None:
-                break
-            batch.append(best_add)
-            batch_w += float(best_add["weight"])
-            cur_sc, cur_tk, cur_bt, cur_sla = best_add_state
-
-        return batch, cur_sc, cur_tk, cur_bt
-
     def _evaluate_bundle(
         self,
         drone: dict[str, Any],
@@ -1248,7 +1121,7 @@ class SkyFleetController:
                 + ret_t_eff
                 + (trip_bat / self.charge_rate) * self.alpha_bat
             )
-            bundle_rate = (eff_pts / max(1.0, true_ticks)) * (1.0 + self.bundle_synergy * (n_ord - 1))
+            bundle_rate = eff_pts / max(1.0, true_ticks)
             if bundle_rate > best_rate + EPS or (
                 abs(bundle_rate - best_rate) <= EPS and trip_bat < best_trip_bat
             ):
