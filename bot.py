@@ -156,6 +156,8 @@ class SkyFleetController:
         self.fleet_heavy_share = 0.15
         self.fleet_runner_share = 0.45
         self.fleet_min_scouts_upgrade = 2
+        # Class-proportional launch headroom (10.5% max_battery) eliminates mid-flight battery aborts
+        self.launch_margin_pct = 0.105
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
         """Draft a high-throughput fleet ordered HEAVY -> RUNNER -> SCOUT."""
@@ -505,12 +507,13 @@ class SkyFleetController:
                 + WEIGHT_DRAIN_COEFF * payload_weight
             )
 
-        # Storm leg: exact 0.55x speed + worst-case headwind at 2.4x battery drain
+        # Storm leg: exact 0.55x vector speed (accounting for crosswind!) + worst-case headwind at 2.4x battery drain
         storm_ticks = 0
         storm_bat = 0.0
         if storm_span > EPS:
             storm_sp_base = max_speed * STORM_SPEED_MULT
-            storm_g = max(2.0, storm_sp_base + worst_along)
+            storm_vec_sp = math.sqrt(max(4.0, storm_sp_base * storm_sp_base - cur_cross * cur_cross))
+            storm_g = max(1.8, storm_vec_sp + worst_along)
             storm_ticks = max(1, math.ceil(storm_span / storm_g))
             storm_actual = max(storm_span / storm_ticks, min(storm_sp_base, storm_span / storm_ticks) + max(0.0, cur_along))
             storm_bat = storm_ticks * (
@@ -754,7 +757,14 @@ class SkyFleetController:
                 if dist_goal > EPS
                 else 0.0
             )
-            extreme_storm_stall = (max_speed * STORM_SPEED_MULT + track_along) < 5.0
+            track_cross = (
+                WIND_DRIFT_FACTOR * abs(-wind_vx * (ty - sy) + wind_vy * (tx - sx)) / dist_goal
+                if dist_goal > EPS
+                else 0.0
+            )
+            storm_sp_b = max_speed * STORM_SPEED_MULT
+            storm_net_g = math.sqrt(max(4.0, storm_sp_b * storm_sp_b - track_cross * track_cross)) + track_along
+            extreme_storm_stall = storm_net_g < 6.5
             near_storm_goal = (
                 (is_rtb and (already_in_storm or (goal_in_storm and (not extreme_storm_stall or distance(sx, sy, tx, ty) <= max_speed * 1.5 + arrival_radius))))
                 or (
@@ -1185,10 +1195,13 @@ class SkyFleetController:
                     tail_req = hov_req
                     endgame_hover = True
 
-            needed_at_hub = outbound_bat + tail_req
+            needed_raw = outbound_bat + tail_req
+            if max_bat < needed_raw:
+                continue
+            needed_at_hub = min(max_bat - 0.1, needed_raw + self.launch_margin_pct * max_bat)
             rem_bat_at_hub = bat - bat_h
             if rem_bat_at_hub < needed_at_hub:
-                if (not hub_powered) or max_bat < needed_at_hub:
+                if not hub_powered:
                     continue
                 wait_chg_ticks = math.ceil((needed_at_hub - rem_bat_at_hub) / self.charge_rate)
             else:
@@ -1627,8 +1640,8 @@ class SkyFleetController:
         ret_cache: dict[tuple[str, str], tuple[dict[str, Any] | None, int, float]] = {}
         leg_cache: dict[tuple[str, str, str, int], tuple[int, float]] = {}
 
-        # Each bid: (bundle_rate, did, oids_tuple, hid, wait_chg_ticks, seq)
-        auction_bids: list[tuple[float, str, tuple[str, ...], str, int, list[dict[str, Any]]]] = []
+        # Each bid: (bundle_rate, did, oids_tuple, hid, wait_chg_ticks, eta_h, seq)
+        auction_bids: list[tuple[float, str, tuple[str, ...], str, int, int, list[dict[str, Any]]]] = []
 
         for drone in free_drones:
             did = drone["id"]
@@ -1672,7 +1685,7 @@ class SkyFleetController:
                     if res is not None:
                         rate, chg_t, _, seq = res
                         singles.append((rate, o))
-                        auction_bids.append((rate, did, (o["id"],), hid, chg_t, seq))
+                        auction_bids.append((rate, did, (o["id"],), hid, chg_t, eta_h, seq))
 
                 if len(singles) < 2:
                     continue
@@ -1717,7 +1730,7 @@ class SkyFleetController:
                     if res is not None:
                         rate, chg_t, _, seq = res
                         oids_t = tuple(bo["id"] for bo in seq)
-                        auction_bids.append((rate, did, oids_t, hid, chg_t, seq))
+                        auction_bids.append((rate, did, oids_t, hid, chg_t, eta_h, seq))
                         good_pairs.append((rate, oi, oj))
 
                 # 3. For HEAVY and RUNNER: extend top 2-order pairs into 3-order chains
@@ -1760,7 +1773,7 @@ class SkyFleetController:
                         if res is not None:
                             rate, chg_t, _, seq = res
                             oids_t = tuple(bo["id"] for bo in seq)
-                            auction_bids.append((rate, did, oids_t, hid, chg_t, seq))
+                            auction_bids.append((rate, did, oids_t, hid, chg_t, eta_h, seq))
                             good_triples.append((rate, o1, o2, o3))
 
                     # 4. For HEAVY: extend top 3-order chains into 4-order chains
@@ -1803,11 +1816,11 @@ class SkyFleetController:
                             if res is not None:
                                 rate, chg_t, _, seq = res
                                 oids_t = tuple(bo["id"] for bo in seq)
-                                auction_bids.append((rate, did, oids_t, hid, chg_t, seq))
+                                auction_bids.append((rate, did, oids_t, hid, chg_t, eta_h, seq))
 
         # Unified Global Auction over ALL (drone, bundle) bids
         auction_bids.sort(key=lambda item: (-item[0], item[1], item[2]))
-        for _, did, oids_t, hid, chg_t, seq in auction_bids:
+        for _, did, oids_t, hid, chg_t, _, seq in auction_bids:
             if did in actions_by_drone:
                 continue
             if any(oid in claimed_orders for oid in oids_t):
@@ -1852,7 +1865,6 @@ class SkyFleetController:
                                 )
                                 if trial_res is None or trial_res[1] > 0:
                                     continue
-                                # Accept if total pts strictly increases and rate stays >= 0.72 * current rate
                                 gain = trial_res[2] - base_pts
                                 if gain > best_ext_gain and trial_res[0] >= self.post_win_rate_floor * cur_res[0]:
                                     best_ext_gain = gain
