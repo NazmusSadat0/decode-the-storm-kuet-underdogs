@@ -92,6 +92,8 @@ class SkyFleetController:
         self.delivery_radius = float(config.get("delivery_radius", DELIVERY_RADIUS))
         self.charge_rate = float(config.get("charge_rate", CHARGE_RATE_PER_TICK))
         self.hubs_meta = {h["id"]: h for h in config.get("hubs", [])}
+        self._cur_tick: int = 0
+        self._cur_wind_forecast: list[dict[str, Any]] = []
         self.drone_base_drain = {
             d["id"]: float(DRONE_SPECS[d["drone_class"]]["base_drain"])
             for d in config.get("drones", [])
@@ -159,6 +161,19 @@ class SkyFleetController:
             scout_count -= 1
             runner_count += 1
             rem_budget -= (cost_r - cost_s)
+
+        # Micro-budget optimization: on small fleets (<6 drones) with leftover >= $50,
+        # swap 1 RUNNER ($110) -> 2 SCOUTs ($160, net +$50) to eliminate budget waste & boost throughput
+        while (
+            rem_budget >= (2 * cost_s - cost_r)
+            and runner_count > 1
+            and rem_slots >= 1
+            and (heavy_count + runner_count + scout_count) < 6
+        ):
+            runner_count -= 1
+            scout_count += 2
+            rem_budget -= (2 * cost_s - cost_r)
+            rem_slots -= 1
 
         if heavy_count + runner_count + scout_count == 0:
             return None
@@ -380,6 +395,66 @@ class SkyFleetController:
                 return False
         return True
 
+    def _safe_rtb_battery(
+        self,
+        x: float,
+        y: float,
+        hub: dict[str, Any],
+        drone: dict[str, Any],
+        payload_weight: float,
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+    ) -> tuple[int, float]:
+        """Conservative return-battery estimator accounting for extreme headwind + storm stacking."""
+        eta, base_bat = self._estimate_travel(
+            x, y, hub["x"], hub["y"], drone, payload_weight,
+            wind_vx, wind_vy, storms, active_nfzs,
+            arrival_radius=max(0.0, self.hub_dock_radius - 2.5),
+        )
+        raw_dist = distance(x, y, hub["x"], hub["y"])
+        eff_dist = max(0.0, raw_dist - max(0.0, self.hub_dock_radius - 2.5))
+        if eff_dist <= EPS:
+            return 0, 0.0
+
+        ux = (float(hub["x"]) - x) / raw_dist
+        uy = (float(hub["y"]) - y) / raw_dist
+        # Worst-case headwind along return track (current wind + any forecast shift within ETA)
+        worst_along = WIND_DRIFT_FACTOR * (wind_vx * ux + wind_vy * uy)
+        for wf in self._cur_wind_forecast:
+            if int(wf["tick"]) <= self._cur_tick + max(eta, 8):
+                w_al = WIND_DRIFT_FACTOR * (float(wf["vx"]) * ux + float(wf["vy"]) * uy)
+                if w_al < worst_along:
+                    worst_along = w_al
+
+        max_speed = float(drone["max_speed"])
+        base_drain = self._base_drain(drone)
+        # Only engage extreme headwind+storm surcharge when headwind is severe (<-7.0 u/t drift,
+        # i.e. |wind| > 20) and path touches a storm, so normal-wind maps are unaffected
+        if worst_along < -7.0 and (
+            in_storm(x, y, storms)
+            or in_storm(hub["x"], hub["y"], storms)
+            or intersects_storm(x, y, hub["x"], hub["y"], storms)
+        ):
+            storm_speed = max(2.5, max_speed * STORM_SPEED_MULT + worst_along)
+            storm_span = eff_dist if (in_storm(x, y, storms) and in_storm(hub["x"], hub["y"], storms)) else min(eff_dist, 120.0)
+            storm_ticks = max(1, math.ceil(storm_span / storm_speed))
+            storm_per_tick = (
+                base_drain
+                + DIST_DRAIN_COEFF * storm_speed
+                + WEIGHT_DRAIN_COEFF * payload_weight
+            ) * STORM_BATTERY_MULT
+            rem_dist = max(0.0, eff_dist - storm_span)
+            clear_speed = max(4.0, max_speed + worst_along)
+            clear_ticks = math.ceil(rem_dist / clear_speed) if rem_dist > EPS else 0
+            clear_bat = clear_ticks * (base_drain + DIST_DRAIN_COEFF * clear_speed + WEIGHT_DRAIN_COEFF * payload_weight)
+            extreme_bat = storm_ticks * storm_per_tick + clear_bat
+            if extreme_bat > base_bat:
+                return max(eta, storm_ticks + clear_ticks), extreme_bat
+
+        return eta, base_bat
+
     def _best_return_hub(
         self,
         x: float,
@@ -393,23 +468,21 @@ class SkyFleetController:
         active_nfzs: list[dict[str, Any]],
         hub_charge_load: dict[str, int] | None = None,
         require_power: bool = True,
+        enforce_battery: bool = False,
     ) -> tuple[dict[str, Any] | None, int, float]:
-        """Return (best_hub, eta_ticks, battery_cost) from (x, y)."""
-        best_hub: dict[str, Any] | None = None
-        best_score = float("inf")
-        best_eta = 0
-        best_cost = float("inf")
+        """Return (best_hub, eta_ticks, battery_cost) from (x, y).
 
+        When enforce_battery=True (live RTB), strictly hard-filters to reachable hubs so a
+        low-battery drone NEVER flies past a nearby hub toward an unreachable one.
+        """
+        bat_now = float(drone["battery"])
+        # Precompute (hub, eta, cost, powered, pad_pen) for all hubs
+        evaluated: list[tuple[dict[str, Any], int, float, bool, float]] = []
         for h in hubs:
-            eta, cost = self._estimate_travel(
-                x, y, h["x"], h["y"], drone, payload_weight,
-                wind_vx, wind_vy, storms, active_nfzs,
-                arrival_radius=max(0.0, self.hub_dock_radius - 2.5),
+            eta, cost = self._safe_rtb_battery(
+                x, y, h, drone, payload_weight, wind_vx, wind_vy, storms, active_nfzs
             )
             powered = self._hub_powered_for_arrival(h, eta)
-            if require_power and not powered:
-                continue
-            # Factor pad queue delay & blackout warning into hub choice
             pad_pen = 0.0
             if hub_charge_load is not None:
                 load_cnt = max(hub_charge_load.get(h["id"], 0), int(h.get("occupied_pads", 0)))
@@ -418,28 +491,36 @@ class SkyFleetController:
                     pad_pen = self.pad_queue_pen * (load_cnt - pads + 1) / pads
             if h.get("power_status") == "WARNING":
                 pad_pen += 3.0
-            metric = cost + pad_pen
-            if metric < best_score - EPS or (abs(metric - best_score) <= EPS and best_hub is not None and h["id"] < best_hub["id"]):
-                best_score = metric
-                best_hub = h
-                best_eta = eta
-                best_cost = cost
+            evaluated.append((h, eta, cost, powered, pad_pen))
 
-        if best_hub is None and require_power:
-            # Emergency fallback: allow docking at an outage hub to survive with 0 drain
-            return self._best_return_hub(
-                x, y, drone, payload_weight, hubs, wind_vx, wind_vy,
-                storms, active_nfzs, hub_charge_load, require_power=False,
-            )
-        # If the chosen powered hub is unreachable with current battery, fall back to closest reachable hub (even outage)
-        if require_power and best_hub is not None and best_cost > float(drone["battery"]) - 1.0:
-            any_hub, any_eta, any_cost = self._best_return_hub(
-                x, y, drone, payload_weight, hubs, wind_vx, wind_vy,
-                storms, active_nfzs, None, require_power=False,
-            )
-            if any_hub is not None and any_cost < best_cost:
-                return any_hub, any_eta, any_cost
-        return best_hub, best_eta, best_cost
+        if not evaluated:
+            return None, 0, float("inf")
+
+        if enforce_battery:
+            # Tier 1: powered hubs safely reachable with current battery
+            tier1 = [e for e in evaluated if e[3] and e[2] <= bat_now - 1.5]
+            if tier1:
+                h, eta, cost, _, _ = min(tier1, key=lambda e: (e[2] + e[4], e[0]["id"]))
+                return h, eta, cost
+            # Tier 2: ANY hub (even busy or outage) reachable with current battery (0 drain once docked!)
+            tier2 = [e for e in evaluated if e[2] <= bat_now - 0.5]
+            if tier2:
+                h, eta, cost, _, _ = min(tier2, key=lambda e: (e[2], e[0]["id"]))
+                return h, eta, cost
+            # Tier 3: absolute minimum battery cost hub (ignore all queue/blackout penalties)
+            h, eta, cost, _, _ = min(evaluated, key=lambda e: (e[2], e[0]["id"]))
+            return h, eta, cost
+
+        # Standard planning mode (e.g., future post-drop return estimate)
+        pool = [e for e in evaluated if (not require_power) or e[3]]
+        if not pool:
+            pool = evaluated
+        h, eta, cost, _, _ = min(pool, key=lambda e: (e[2] + e[4], e[0]["id"]))
+        if require_power and cost > bat_now - 1.0:
+            h_any, eta_any, cost_any, _, _ = min(evaluated, key=lambda e: (e[2], e[0]["id"]))
+            if cost_any < cost:
+                return h_any, eta_any, cost_any
+        return h, eta, cost
 
     def _build_routing_obstacles(
         self,
@@ -596,14 +677,21 @@ class SkyFleetController:
                 wind_vx, wind_vy, storms, active_nfzs,
             )
             rem_d = max(0.0, distance(nx, ny, tx, ty) - arrival_radius)
+            # Check if entering a storm toward this target would stall the drone in extreme headwind (<5 u/t)
+            track_along = (
+                WIND_DRIFT_FACTOR * (wind_vx * (tx - sx) + wind_vy * (ty - sy)) / dist_goal
+                if dist_goal > EPS
+                else 0.0
+            )
+            extreme_storm_stall = (max_speed * STORM_SPEED_MULT + track_along) < 5.0
             near_storm_goal = (
-                (is_rtb and (already_in_storm or goal_in_storm))
+                (is_rtb and (already_in_storm or (goal_in_storm and (not extreme_storm_stall or distance(sx, sy, tx, ty) <= max_speed * 1.5 + arrival_radius))))
                 or (
                     goal_in_storm
                     and (
                         rem_d <= EPS
                         or already_in_storm
-                        or distance(sx, sy, tx, ty) <= max_speed * 5.0 + arrival_radius
+                        or (not extreme_storm_stall and distance(sx, sy, tx, ty) <= max_speed * 5.0 + arrival_radius)
                     )
                 )
             )
@@ -924,6 +1012,8 @@ class SkyFleetController:
         tick = int(state["tick"])
         wind_vx = float(state["wind"]["vx"])
         wind_vy = float(state["wind"]["vy"])
+        self._cur_tick = tick
+        self._cur_wind_forecast = list(state.get("wind_forecast", []))
         storms = list(state.get("storms", []))
         no_fly_zones = list(state.get("no_fly_zones", []))
         active_nfzs = [z for z in no_fly_zones if z.get("status") == "ACTIVE"]
@@ -974,7 +1064,8 @@ class SkyFleetController:
                     # Abort mission and RTB immediately
                     rtb_hub, _, _ = self._best_return_hub(
                         float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
-                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load,
+                        require_power=True, enforce_battery=True,
                     )
                     if rtb_hub is not None:
                         if distance(drone["x"], drone["y"], rtb_hub["x"], rtb_hub["y"]) <= self.hub_dock_radius - 0.05:
@@ -1177,7 +1268,8 @@ class SkyFleetController:
                 else:
                     rtb_hub, _, _ = self._best_return_hub(
                         float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
-                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load,
+                        require_power=True, enforce_battery=True,
                     )
                     if rtb_hub is not None:
                         if at_h is not None and at_h["id"] == rtb_hub["id"]:
@@ -1687,7 +1779,8 @@ class SkyFleetController:
                 if best_chain_hub is None:
                     best_chain_hub, _, _ = self._best_return_hub(
                         float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
-                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load,
+                        require_power=True, enforce_battery=True,
                     )
                 if best_chain_hub is not None:
                     hub_charge_load[best_chain_hub["id"]] += 1
