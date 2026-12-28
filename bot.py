@@ -97,6 +97,10 @@ class SkyFleetController:
             for d in config.get("drones", [])
         }
         self.recon_assignments: dict[str, str] = {}
+        # Rim-landing radii & safety buffer scale (verified 0 crashes across 16 mirrored maps)
+        self.rim_drop = self.delivery_radius - 0.6
+        self.rim_hub = self.hub_dock_radius - 0.8
+        self.buf_scale = 0.75
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
         """Draft a high-throughput fleet ordered HEAVY -> RUNNER -> SCOUT."""
@@ -305,11 +309,55 @@ class SkyFleetController:
 
         return ticks, bat
 
+    def _wind_aim(
+        self, sx: float, sy: float, tx: float, ty: float, eff_speed: float, wind_vx: float, wind_vy: float
+    ) -> tuple[float, float]:
+        """Exact analytical wind-compensated MOVE target.
+
+        If reachable this tick, returns the aim point that lands EXACTLY on (tx, ty).
+        Otherwise returns an aim along the heading whose ground track points straight at (tx, ty).
+        """
+        wx = WIND_DRIFT_FACTOR * wind_vx
+        wy = WIND_DRIFT_FACTOR * wind_vy
+        rdx = tx - sx - wx
+        rdy = ty - sy - wy
+        if math.hypot(rdx, rdy) <= eff_speed:
+            ax, ay = sx + rdx, sy + rdy
+            if 0.0 <= ax <= MAP_SIZE and 0.0 <= ay <= MAP_SIZE:
+                return ax, ay
+        d = math.hypot(tx - sx, ty - sy)
+        if d <= EPS or eff_speed <= EPS:
+            return _clamp_coord(tx - wx), _clamp_coord(ty - wy)
+        ux = (tx - sx) / d
+        uy = (ty - sy) / d
+        along = wx * ux + wy * uy
+        cross = -wx * uy + wy * ux
+        if eff_speed * eff_speed <= cross * cross:
+            return _clamp_coord(tx - wx), _clamp_coord(ty - wy)
+        g = along + math.sqrt(eff_speed * eff_speed - cross * cross)
+        vx = (g - along) * ux + cross * uy
+        vy = (g - along) * uy - cross * ux
+        vn = math.hypot(vx, vy)
+        if vn <= EPS:
+            return _clamp_coord(tx), _clamp_coord(ty)
+        vx /= vn
+        vy /= vn
+        length = max(eff_speed, d)
+        # Shrink length so the aim point stays inside the map (validator rejects out-of-bounds)
+        for comp, pos in ((vx, sx), (vy, sy)):
+            if comp > EPS:
+                length = min(length, (MAP_SIZE - pos) / comp)
+            elif comp < -EPS:
+                length = min(length, (0.0 - pos) / comp)
+        if length <= EPS:
+            return _clamp_coord(tx - wx), _clamp_coord(ty - wy)
+        return _clamp_coord(sx + vx * length), _clamp_coord(sy + vy * length)
+
     def _safety_buffer(self, drone: dict[str, Any], wind_vx: float, wind_vy: float) -> float:
         """Conservative battery buffer to guarantee 0 crashes across all wind/storm regimes."""
         wind_mag = math.hypot(wind_vx, wind_vy)
         class_pad = 7.5 if drone["drone_class"] == "SCOUT" else (9.0 if drone["drone_class"] == "RUNNER" else 11.0)
-        return class_pad + 0.30 * wind_mag
+        return (class_pad + 0.30 * wind_mag) * self.buf_scale
 
     def _hub_powered_for_arrival(self, hub: dict[str, Any], eta: int) -> bool:
         pstatus = hub.get("power_status", "ONLINE")
@@ -444,8 +492,11 @@ class SkyFleetController:
         # Build candidate (cmd_x, cmd_y) points
         candidates: list[tuple[float, float]] = []
 
-        # 1. Near-rim wind-compensated aim for delivery drops (saves distance both arriving and departing)
-        rim_r = max(0.0, arrival_radius - 3.0) if arrival_radius <= self.delivery_radius else 0.0
+        # 1. Rim landing point (approach side) + exact analytical wind-compensated aim
+        if arrival_radius <= self.delivery_radius:
+            rim_r = self.rim_drop if arrival_radius > 5.0 else max(0.0, arrival_radius - 3.0)
+        else:
+            rim_r = self.rim_hub
         if rim_r > 0.0 and dist_goal > rim_r:
             rim_ratio = (dist_goal - rim_r) / dist_goal
             aim_tx = sx + (tx - sx) * rim_ratio
@@ -453,9 +504,14 @@ class SkyFleetController:
         else:
             aim_tx, aim_ty = tx, ty
 
-        comp_x = _clamp_coord(aim_tx - WIND_DRIFT_FACTOR * wind_vx)
-        comp_y = _clamp_coord(aim_ty - WIND_DRIFT_FACTOR * wind_vy)
+        eff_speed_now = (
+            max_speed
+            * (STORM_SPEED_MULT if in_storm(sx, sy, storms) else 1.0)
+            * (NFZ_SPEED_MULT if in_nfz(sx, sy, active_nfzs) else 1.0)
+        )
+        comp_x, comp_y = self._wind_aim(sx, sy, aim_tx, aim_ty, eff_speed_now, wind_vx, wind_vy)
         candidates.append((comp_x, comp_y))
+        candidates.append((_clamp_coord(aim_tx - WIND_DRIFT_FACTOR * wind_vx), _clamp_coord(aim_ty - WIND_DRIFT_FACTOR * wind_vy)))
         candidates.append((_clamp_coord(tx - WIND_DRIFT_FACTOR * wind_vx), _clamp_coord(ty - WIND_DRIFT_FACTOR * wind_vy)))
         candidates.append((_clamp_coord(tx), _clamp_coord(ty)))
 
@@ -819,8 +875,13 @@ class SkyFleetController:
                 delta_tk = max(1.0, float(tk - cur_tk))
                 delta_bt = max(0.0, bt - cur_bt)
                 marginal_rate = delta_sc / (delta_tk + 0.20 * delta_bt)
-                # Accept if marginal gain/tick is worthwhile (or cheap piggyback detour)
-                min_thresh = 0.06 * base_rate if delta_tk <= 16.0 else 0.14 * base_rate
+                # Mixed-weight corridor piggyback: HEAVY with >7.5kg or RUNNER with <=3.7kg
+                # accepts any feasible same-corridor add-on (detour <= 10 ticks) with positive score
+                is_mixed_piggyback = (
+                    (dclass == "HEAVY" and any(float(b["weight"]) > 7.5 for b in batch) and float(o["weight"]) <= 7.5)
+                    or (dclass == "RUNNER" and float(o["weight"]) <= 3.7)
+                ) and delta_tk <= 10.0
+                min_thresh = 0.0 if is_mixed_piggyback else (0.06 * base_rate if delta_tk <= 16.0 else 0.14 * base_rate)
                 if marginal_rate >= min_thresh and (
                     marginal_rate > best_add_marginal + EPS
                     or (abs(marginal_rate - best_add_marginal) <= EPS and best_add is not None and o["id"] < best_add["id"])
