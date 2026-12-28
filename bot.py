@@ -97,10 +97,12 @@ class SkyFleetController:
             for d in config.get("drones", [])
         }
         self.recon_assignments: dict[str, str] = {}
+        self.relay_targets: dict[str, str] = {}
         # Rim-landing radii & safety buffer scale (verified 0 crashes across 16 mirrored maps)
         self.rim_drop = self.delivery_radius - 0.6
         self.rim_hub = self.hub_dock_radius - 0.8
         self.buf_scale = 0.75
+        self.relay_mode = "hybrid"  # "none" | "unload" | "pitstop" | "hybrid"
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
         """Draft a high-throughput fleet ordered HEAVY -> RUNNER -> SCOUT."""
@@ -968,8 +970,14 @@ class SkyFleetController:
                         return
             actions_by_drone[did] = {"type": "MOVE", "drone_id": did, "x": cmd_x, "y": cmd_y, "debug_label": label}
 
+        # Clean up stale relay_targets for orders no longer carried/visible
+        active_order_ids = set(order_map.keys())
+        for oid in list(self.relay_targets.keys()):
+            if oid not in active_order_ids or order_map[oid]["status"] != "LOADED":
+                self.relay_targets.pop(oid, None)
+
         # --------------------------------------------------------------
-        # Phase 1: Drones currently carrying cargo -> Deliver or Safe RTB
+        # Phase 1: Drones currently carrying cargo -> Deliver, Relay, or Safe RTB
         # --------------------------------------------------------------
         for drone in drones:
             if drone["crashed"] or not drone["cargo"]:
@@ -981,6 +989,58 @@ class SkyFleetController:
 
             buf = self._safety_buffer(drone, wind_vx, wind_vy)
             at_h = docked_hub(drone)
+
+            # Check if carrying relay orders bound for a forward hub B
+            if self.relay_mode != "none":
+                relay_here = [
+                    o for o in cargo_orders
+                    if at_h is not None and self.relay_targets.get(o["id"]) == at_h["id"]
+                ]
+                if relay_here:
+                    # Decide UNLOAD (Option A) vs keep-and-charge pit-stop (Option B)
+                    do_unload = self.relay_mode == "unload"
+                    if self.relay_mode == "hybrid":
+                        # Unload if multi-order ferry, or hub is in outage, or a charged capable empty drone is at B
+                        if len(relay_here) >= 2 or not self._hub_powered_for_arrival(at_h, 0):
+                            do_unload = True
+                        else:
+                            max_rw = max(float(ro["weight"]) for ro in relay_here)
+                            has_ready_handoff = any(
+                                (not d2["crashed"])
+                                and d2["id"] != did
+                                and not d2["cargo"]
+                                and float(d2["max_payload"]) >= max_rw - EPS
+                                and float(d2["battery"]) >= 0.75 * float(d2["max_battery"])
+                                and distance(d2["x"], d2["y"], at_h["x"], at_h["y"]) <= self.hub_dock_radius - 0.05
+                                for d2 in drones
+                            )
+                            do_unload = has_ready_handoff
+
+                    for ro in relay_here:
+                        self.relay_targets.pop(ro["id"], None)
+                    if do_unload:
+                        actions_by_drone[did] = {
+                            "type": "UNLOAD",
+                            "drone_id": did,
+                            "hub_id": at_h["id"],
+                            "order_ids": [ro["id"] for ro in relay_here],
+                            "debug_label": f"rly{len(relay_here)}_{at_h['id']}",
+                        }
+                        continue
+                    # Otherwise fall through to normal Phase 1 (will charge at B then deliver!)
+
+                relay_dests = {self.relay_targets[o["id"]] for o in cargo_orders if o["id"] in self.relay_targets}
+                if len(relay_dests) == 1 and all(o["id"] in self.relay_targets for o in cargo_orders):
+                    rhid = next(iter(relay_dests))
+                    rhub = hub_map.get(rhid)
+                    if rhub is not None:
+                        issue_move_or_rtb(
+                            drone, float(rhub["x"]), float(rhub["y"]),
+                            label=f"ferry_{rhid}",
+                            arrival_radius=self.hub_dock_radius - 2.0,
+                            is_rtb=False,
+                        )
+                        continue
 
             # Check if we can DELIVER any carried order right now
             deliverable_now = [
@@ -1327,6 +1387,167 @@ class SkyFleetController:
                     arrival_radius=self.hub_dock_radius - 2.0,
                     is_rtb=False,
                 )
+
+        # --------------------------------------------------------------
+        # Phase 4B: Feasibility-Gated Forward-Hub Relay / Pit-Stop (ONLY for idle docked drones
+        # with no direct order at ANY hub, and ONLY for high-value on-time CRITICAL/URGENT orders)
+        # --------------------------------------------------------------
+        if self.relay_mode != "none" and len(hubs) >= 2 and tick < self.max_ticks - 24:
+            for drone in drones:
+                did = drone["id"]
+                if drone["crashed"] or did in actions_by_drone:
+                    continue
+                at_h = docked_hub(drone)
+                if at_h is None:
+                    continue
+                hid = at_h["id"]
+                max_p = float(drone["max_payload"])
+                bat = float(drone["battery"])
+                max_bat = float(drone["max_battery"])
+                buf = self._safety_buffer(drone, wind_vx, wind_vy)
+                if bat < 0.70 * max_bat:
+                    continue
+
+                local = [
+                    o for o in orders_by_hub.get(hid, [])
+                    if o["id"] not in claimed_orders
+                    and float(o["weight"]) <= max_p - EPS
+                    and o["priority"] in ("CRITICAL", "URGENT")
+                ]
+                if not local:
+                    continue
+
+                cands_by_hub: dict[str, list[tuple[float, dict[str, Any]]]] = {}
+                for o in local:
+                    _, _, bt_direct, _ = self._evaluate_route(
+                        float(at_h["x"]), float(at_h["y"]), tick + 1, tick, [o],
+                        drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+                    )
+                    a_powered = self._hub_powered_for_arrival(at_h, 0)
+                    if a_powered and bt_direct + buf <= max_bat:
+                        continue
+                    if (not a_powered) and bt_direct + buf <= bat:
+                        continue
+
+                    d_ao = distance(at_h["x"], at_h["y"], o["x"], o["y"])
+                    best_b: dict[str, Any] | None = None
+                    best_b_score = 0.0
+                    for h_b in hubs:
+                        if h_b["id"] == hid:
+                            continue
+                        if distance(h_b["x"], h_b["y"], o["x"], o["y"]) >= d_ao - 80.0:
+                            continue
+                        eta_ab, bat_ab = self._estimate_travel(
+                            float(at_h["x"]), float(at_h["y"]), h_b["x"], h_b["y"],
+                            drone, float(o["weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                            arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
+                        )
+                        if bat < bat_ab + buf * 0.85:
+                            continue
+                        if not self._hub_powered_for_arrival(h_b, eta_ab):
+                            continue
+                        eta_bo, bat_bo = self._estimate_travel(
+                            float(h_b["x"]), float(h_b["y"]), o["x"], o["y"],
+                            drone, float(o["weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                            arrival_radius=max(0.0, self.delivery_radius - 2.0),
+                        )
+                        _, _, ret_bo = self._best_return_hub(
+                            float(o["x"]), float(o["y"]), drone, 0.0, hubs,
+                            wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                        )
+                        need_at_b = bat_bo + 0.5 + ret_bo + buf
+                        if max_bat < need_at_b:
+                            continue
+                        chg_t = max(1, math.ceil(max(0.0, need_at_b - (bat - bat_ab)) / self.charge_rate))
+                        deliv_t = tick + 1 + eta_ab + chg_t + eta_bo
+                        if deliv_t > int(o["deadline_tick"]) or deliv_t >= self.max_ticks:
+                            continue
+                        sc = _expected_order_score(o, tick, deliv_t)
+                        if sc <= 0.0:
+                            continue
+                        val_rate = sc / max(2.0, 1 + eta_ab + chg_t + eta_bo)
+                        if val_rate > best_b_score:
+                            best_b_score = val_rate
+                            best_b = h_b
+
+                    if best_b is not None:
+                        cands_by_hub.setdefault(best_b["id"], []).append((best_b_score, o))
+
+                if not cands_by_hub:
+                    continue
+
+                best_bhid = ""
+                best_rbatch: list[dict[str, Any]] = []
+                best_rval = 0.0
+                for bhid, items in cands_by_hub.items():
+                    items.sort(key=lambda x: (-x[0], x[1]["id"]))
+                    h_b = hub_map[bhid]
+                    rbatch: list[dict[str, Any]] = []
+                    rw = 0.0
+                    rval = 0.0
+                    max_items = 1 if self.relay_mode == "pitstop" else (4 if drone["drone_class"] == "HEAVY" else 2)
+                    for sc_i, o in items:
+                        if len(rbatch) >= max_items:
+                            break
+                        if rw + float(o["weight"]) > max_p - EPS:
+                            continue
+                        _, exact_bat_ab = self._estimate_travel(
+                            float(at_h["x"]), float(at_h["y"]), h_b["x"], h_b["y"],
+                            drone, rw + float(o["weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                            arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
+                        )
+                        if bat < exact_bat_ab + buf * 0.85:
+                            continue
+                        rbatch.append(o)
+                        rw += float(o["weight"])
+                        rval += sc_i
+                    if rbatch and rval > best_rval:
+                        best_rval = rval
+                        best_bhid = bhid
+                        best_rbatch = rbatch
+
+                if best_rbatch:
+                    # Piggyback any compatible local STANDARD orders also strictly closer to best_bhid
+                    h_b = hub_map[best_bhid]
+                    rw = sum(float(bo["weight"]) for bo in best_rbatch)
+                    max_items = 1 if self.relay_mode == "pitstop" else (5 if drone["drone_class"] == "HEAVY" else 3)
+                    if len(best_rbatch) < max_items:
+                        extra_std = [
+                            o for o in orders_by_hub.get(hid, [])
+                            if o["id"] not in claimed_orders
+                            and o not in best_rbatch
+                            and o["priority"] == "STANDARD"
+                            and float(o["weight"]) <= max_p - rw - EPS
+                            and distance(h_b["x"], h_b["y"], o["x"], o["y"]) < distance(at_h["x"], at_h["y"], o["x"], o["y"]) - 80.0
+                        ]
+                        extra_std.sort(key=lambda o: (-float(o["base_reward"]), int(o["deadline_tick"]), o["id"]))
+                        for o in extra_std:
+                            if len(best_rbatch) >= max_items:
+                                break
+                            if rw + float(o["weight"]) > max_p - EPS:
+                                continue
+                            eta_ab_e, bat_ab_e = self._estimate_travel(
+                                float(at_h["x"]), float(at_h["y"]), h_b["x"], h_b["y"],
+                                drone, rw + float(o["weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                                arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
+                            )
+                            if bat < bat_ab_e + buf * 0.85:
+                                continue
+                            if tick + 1 + eta_ab_e + 15 > int(o["expire_tick"]):
+                                continue
+                            best_rbatch.append(o)
+                            rw += float(o["weight"])
+
+                    for bo in best_rbatch:
+                        claimed_orders.add(bo["id"])
+                        self.relay_targets[bo["id"]] = best_bhid
+                    actions_by_drone[did] = {
+                        "type": "LOAD",
+                        "drone_id": did,
+                        "hub_id": hid,
+                        "order_ids": [bo["id"] for bo in best_rbatch],
+                        "debug_label": f"rld{len(best_rbatch)}_{best_bhid}",
+                    }
 
         # --------------------------------------------------------------
         # Phase 5: Idle / Top-Up / Return-to-Base for Unassigned Drones
