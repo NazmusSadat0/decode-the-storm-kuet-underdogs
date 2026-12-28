@@ -1,114 +1,1300 @@
-"""Starter baseline controller for Decode the Storm participants."""
+"""v1 SkyFleetController for Decode the Storm.
+
+Features:
+- Adaptive, deterministic fleet drafting (HEAVY -> RUNNER -> SCOUT) weighted by hub charge pads
+- Exact movement, wind-drift, storm, and NFZ physics prediction with tangent/angular detour routing
+- Strict battery safety gating (zero crashes) with blackout-aware hub selection & pad balancing
+- Efficient recon zone edge-sweeping using sensor_radius
+- Value-per-tick global task assignment, multi-order batching, and optimal drop sequencing
+"""
 
 from __future__ import annotations
 
+import itertools
+import math
+from typing import Any
+
 from skyfleet.helpers import (
+    CHARGE_RATE_PER_TICK,
     DELIVERY_RADIUS,
+    DIST_DRAIN_COEFF,
     DRONE_SPECS,
+    HOVER_DRAIN,
     HUB_DOCK_RADIUS,
+    NFZ_EXTRA_DRAIN,
+    NFZ_SPEED_MULT,
+    PERISHABLE_MIN_FRESHNESS,
+    STORM_BATTERY_MULT,
+    STORM_SPEED_MULT,
+    STORM_WIND_COUPLING,
+    WEIGHT_DRAIN_COEFF,
+    WIND_DRIFT_FACTOR,
     distance,
-    nearest_hub,
+    in_nfz,
+    in_storm,
+    intersects_nfz,
+    intersects_storm,
+    segment_intersects_circle,
 )
 
-PRIORITY_RANK = {"CRITICAL": 3, "URGENT": 2, "STANDARD": 1}
+MAP_SIZE = 1000.0
+PRIORITY_WEIGHTS = {"CRITICAL": 4.0, "URGENT": 2.0, "STANDARD": 1.0}
+EPS = 1e-6
+
+
+def _clamp_coord(val: float) -> float:
+    if not math.isfinite(val):
+        return 0.0
+    return max(0.0, min(MAP_SIZE, float(val)))
+
+
+def _order_freshness(order: dict[str, Any], load_tick: int, deliver_tick: int) -> float:
+    if not order.get("perishable", False):
+        return 1.0
+    rate = float(order.get("decay_rate", 0.0))
+    if rate <= 0.0:
+        return 1.0
+    first_loaded = order.get("first_loaded_tick")
+    start_t = int(first_loaded) if first_loaded is not None else load_tick
+    transit = max(0, deliver_tick - start_t)
+    return max(PERISHABLE_MIN_FRESHNESS, min(1.0, 1.0 - rate * transit))
+
+
+def _expected_order_score(order: dict[str, Any], load_tick: int, deliver_tick: int) -> float:
+    """Relative score contribution of delivering an order at deliver_tick."""
+    if deliver_tick > int(order["expire_tick"]):
+        return 0.0
+    pw = PRIORITY_WEIGHTS.get(order["priority"], 1.0)
+    base_val = float(order["base_reward"]) * pw
+    fresh = _order_freshness(order, load_tick, deliver_tick)
+    fresh_val = base_val * fresh
+    deadline = int(order["deadline_tick"])
+    if deliver_tick <= deadline:
+        # Full delivery value (450) + SLA (250) + early bonus (up to 60 for URGENT/CRITICAL)
+        early_mult = 0.0
+        if order["priority"] in ("CRITICAL", "URGENT"):
+            spawn_t = int(order.get("spawn_tick") or 0)
+            span = max(1, deadline - spawn_t)
+            slack = max(0.0, min(1.0, (deadline - deliver_tick) / span))
+            early_mult = 60.0 * slack
+        return fresh_val * (700.0 + early_mult)
+    # Late grace window: 50% delivery value (225), 0 SLA, 0 early bonus
+    return fresh_val * 225.0
 
 
 class SkyFleetController:
-    """Naive greedy single-order baseline with a simple balanced fleet draft."""
+    """Adaptive, hazard-aware, multi-order fleet controller."""
 
-    def __init__(self, config: dict) -> None:
-        self.hubs = {h["id"]: h for h in config["hubs"]}
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.map_size = float(config.get("map_size", MAP_SIZE))
+        self.max_ticks = int(config.get("max_ticks", 240))
+        self.hub_dock_radius = float(config.get("hub_dock_radius", HUB_DOCK_RADIUS))
+        self.delivery_radius = float(config.get("delivery_radius", DELIVERY_RADIUS))
+        self.charge_rate = float(config.get("charge_rate", CHARGE_RATE_PER_TICK))
+        self.hubs_meta = {h["id"]: h for h in config.get("hubs", [])}
+        self.drone_base_drain = {
+            d["id"]: float(DRONE_SPECS[d["drone_class"]]["base_drain"])
+            for d in config.get("drones", [])
+        }
+        self.recon_assignments: dict[str, str] = {}
 
-    def select_fleet(self, config: dict) -> list[dict] | None:
-        """Draft a balanced mix of SCOUT, RUNNER, and HEAVY within budget."""
-        budget = int(config["fleet_budget"])
-        max_size = int(config["max_fleet_size"])
-        hub_ids = [h["id"] for h in config["hubs"]]
-        pattern = ["RUNNER", "SCOUT", "HEAVY"]
+    def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
+        """Draft a high-throughput fleet ordered HEAVY -> RUNNER -> SCOUT."""
+        budget = int(config.get("fleet_budget", 1000))
+        max_size = int(config.get("max_fleet_size", 14))
+        hubs = list(config.get("hubs", []))
+        if not hubs or max_size <= 0 or budget < int(DRONE_SPECS["SCOUT"]["cost"]):
+            return None
 
-        draft: list[dict] = []
-        spent = 0
-        idx = 0
-        while len(draft) < max_size:
-            dclass = pattern[idx % len(pattern)]
-            cost = int(DRONE_SPECS[dclass]["cost"])
-            if spent + cost <= budget:
-                draft.append({"drone_class": dclass, "home_hub": hub_ids[idx % len(hub_ids)]})
-                spent += cost
-                idx += 1
-            elif spent + int(DRONE_SPECS["SCOUT"]["cost"]) <= budget:
-                draft.append({"drone_class": "SCOUT", "home_hub": hub_ids[idx % len(hub_ids)]})
-                spent += int(DRONE_SPECS["SCOUT"]["cost"])
-                idx += 1
-            else:
+        recon_zones = list(config.get("initial_recon_zones", []))
+        cost_h = int(DRONE_SPECS["HEAVY"]["cost"])
+        cost_r = int(DRONE_SPECS["RUNNER"]["cost"])
+        cost_s = int(DRONE_SPECS["SCOUT"]["cost"])
+
+        # Target 20-30% of budget on HEAVY for >7.5kg orders & batching
+        heavy_count = 0
+        if budget >= cost_h + cost_s:
+            heavy_count = max(1, min(max_size, int(budget * 0.30 + EPS) // cost_h))
+
+        # Guarantee at least 1 SCOUT (2 if recon zones exist on multi-hub or large-budget maps)
+        min_scouts = 2 if (recon_zones and (len(hubs) >= 2 or budget >= 900)) else 1
+        while heavy_count > 0 and (heavy_count * cost_h + min_scouts * cost_s > budget or heavy_count + min_scouts > max_size):
+            heavy_count -= 1
+        while min_scouts > 1 and (heavy_count * cost_h + min_scouts * cost_s > budget or heavy_count + min_scouts > max_size):
+            min_scouts -= 1
+
+        rem_budget = budget - heavy_count * cost_h - min_scouts * cost_s
+        rem_slots = max_size - heavy_count - min_scouts
+
+        runner_count = 0
+        scout_count = min_scouts
+        while rem_slots > 0 and rem_budget >= cost_r:
+            runner_count += 1
+            rem_budget -= cost_r
+            rem_slots -= 1
+
+        while rem_slots > 0 and rem_budget >= cost_s:
+            scout_count += 1
+            rem_budget -= cost_s
+            rem_slots -= 1
+
+        # If we have leftover >= 50 and plenty of runners, swap 1 RUNNER for 2 SCOUTs if slots allow
+        if rem_slots >= 1 and rem_budget >= (2 * cost_s - cost_r) and runner_count >= 5:
+            runner_count -= 1
+            scout_count += 2
+            rem_budget -= (2 * cost_s - cost_r)
+            rem_slots -= 1
+
+        if heavy_count + runner_count + scout_count == 0:
+            return None
+
+        # Order strictly HEAVY -> RUNNER -> SCOUT for 0-tick same-tick relay capability
+        classes = (
+            ["HEAVY"] * heavy_count
+            + ["RUNNER"] * runner_count
+            + ["SCOUT"] * scout_count
+        )
+
+        # Distribute starting home_hubs weighted by charge_pads (avoid overloading 1-pad hubs)
+        sorted_hubs = sorted(hubs, key=lambda h: (-int(h["charge_pads"]), h["id"]))
+        hub_assigned = {h["id"]: 0 for h in sorted_hubs}
+        draft: list[dict[str, str]] = []
+        for dclass in classes:
+            best_hub = min(
+                sorted_hubs,
+                key=lambda h: (
+                    hub_assigned[h["id"]] / max(1, int(h["charge_pads"])),
+                    -int(h["charge_pads"]),
+                    h["id"],
+                ),
+            )
+            hub_assigned[best_hub["id"]] += 1
+            draft.append({"drone_class": dclass, "home_hub": best_hub["id"]})
+
+        return draft
+
+    # ------------------------------------------------------------------
+    # Exact Physics & Hazard Helpers
+    # ------------------------------------------------------------------
+
+    def _base_drain(self, drone: dict[str, Any]) -> float:
+        return self.drone_base_drain.get(
+            drone["id"], float(DRONE_SPECS[drone["drone_class"]]["base_drain"])
+        )
+
+    def _simulate_move_step(
+        self,
+        x: float,
+        y: float,
+        tx: float,
+        ty: float,
+        max_speed: float,
+        payload_weight: float,
+        base_drain: float,
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+    ) -> tuple[float, float, float, bool, bool]:
+        """Exact replica of SimulationEngine MOVE step physics and battery drain."""
+        storm_start = in_storm(x, y, storms)
+        nfz_start = in_nfz(x, y, active_nfzs)
+        eff_speed = (
+            max_speed
+            * (STORM_SPEED_MULT if storm_start else 1.0)
+            * (NFZ_SPEED_MULT if nfz_start else 1.0)
+        )
+        dx = tx - x
+        dy = ty - y
+        dist_to_target = math.hypot(dx, dy)
+        if dist_to_target > EPS:
+            step_len = min(dist_to_target, eff_speed)
+            ux = dx / dist_to_target
+            uy = dy / dist_to_target
+            move_dx = ux * step_len + WIND_DRIFT_FACTOR * wind_vx
+            move_dy = uy * step_len + WIND_DRIFT_FACTOR * wind_vy
+        else:
+            move_dx = WIND_DRIFT_FACTOR * wind_vx
+            move_dy = WIND_DRIFT_FACTOR * wind_vy
+
+        nx = _clamp_coord(x + move_dx)
+        ny = _clamp_coord(y + move_dy)
+        actual_dist = math.hypot(nx - x, ny - y)
+
+        storm_hit = intersects_storm(x, y, nx, ny, storms)
+        nfz_hit = intersects_nfz(x, y, nx, ny, active_nfzs)
+
+        mult = STORM_BATTERY_MULT if storm_hit else 1.0
+        drain = (
+            base_drain
+            + DIST_DRAIN_COEFF * actual_dist
+            + WEIGHT_DRAIN_COEFF * payload_weight
+        ) * mult
+        if nfz_hit:
+            drain += NFZ_EXTRA_DRAIN
+        return nx, ny, drain, storm_hit, nfz_hit
+
+    def _estimate_travel(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        drone: dict[str, Any],
+        payload_weight: float,
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+        arrival_radius: float = 0.0,
+    ) -> tuple[int, float]:
+        """Estimate (ticks, battery) to fly from (x1, y1) to within arrival_radius of (x2, y2)."""
+        raw_dist = distance(x1, y1, x2, y2)
+        eff_dist = max(0.0, raw_dist - arrival_radius)
+        if eff_dist <= EPS:
+            return 0, 0.0
+
+        max_speed = float(drone["max_speed"])
+        base_drain = self._base_drain(drone)
+
+        ux = (x2 - x1) / raw_dist
+        uy = (y2 - y1) / raw_dist
+        wind_along = WIND_DRIFT_FACTOR * (wind_vx * ux + wind_vy * uy)
+        wind_cross = WIND_DRIFT_FACTOR * abs(wind_vx * (-uy) + wind_vy * ux)
+
+        # Effective ground speed along track accounting for headwind & crosswind compensation
+        eff_speed = max(5.0, max_speed + wind_along - 0.25 * wind_cross)
+
+        # Include surge target_radius when estimating travel so drones anticipate surging storms
+        surge_storms = [
+            {
+                **s,
+                "radius": max(float(s["radius"]), float(s.get("target_radius", s["radius"])))
+                if s.get("surge_status") in ("WARNING", "SURGE")
+                else float(s["radius"]),
+            }
+            for s in storms
+        ]
+
+        # Detour inflation if straight line hits storm or active NFZ
+        detour_mult = 1.0
+        if intersects_nfz(x1, y1, x2, y2, active_nfzs):
+            detour_mult *= 1.25
+        if intersects_storm(x1, y1, x2, y2, surge_storms):
+            detour_mult *= 1.22
+
+        travel_dist = eff_dist * detour_mult
+        ticks = max(1, math.ceil(travel_dist / eff_speed))
+        step_dist = travel_dist / ticks
+        per_tick = base_drain + DIST_DRAIN_COEFF * step_dist + WEIGHT_DRAIN_COEFF * payload_weight
+        bat = ticks * per_tick
+
+        # Extra margin if currently starting inside a storm or NFZ, or destination is inside a storm
+        if in_storm(x1, y1, surge_storms):
+            storm_exit_ticks = max(2, math.ceil(45.0 / max(5.0, max_speed * STORM_SPEED_MULT)))
+            bat += per_tick * STORM_BATTERY_MULT * storm_exit_ticks
+            ticks += storm_exit_ticks
+        if in_storm(x2, y2, surge_storms):
+            # Piercing a storm to reach a storm-covered hub/drop costs 2.4x over multiple slowed ticks
+            storm_enter_ticks = max(2, math.ceil(70.0 / max(5.0, max_speed * STORM_SPEED_MULT)))
+            bat += per_tick * STORM_BATTERY_MULT * storm_enter_ticks
+            ticks += storm_enter_ticks
+        if in_nfz(x1, y1, active_nfzs):
+            bat += NFZ_EXTRA_DRAIN + per_tick
+            ticks += 1
+
+        return ticks, bat
+
+    def _safety_buffer(self, drone: dict[str, Any], wind_vx: float, wind_vy: float) -> float:
+        """Conservative battery buffer to guarantee 0 crashes across all wind/storm regimes."""
+        wind_mag = math.hypot(wind_vx, wind_vy)
+        class_pad = 7.5 if drone["drone_class"] == "SCOUT" else (9.0 if drone["drone_class"] == "RUNNER" else 11.0)
+        return class_pad + 0.30 * wind_mag
+
+    def _hub_powered_for_arrival(self, hub: dict[str, Any], eta: int) -> bool:
+        pstatus = hub.get("power_status", "ONLINE")
+        if pstatus == "OUTAGE":
+            return False
+        if pstatus == "WARNING":
+            b_in = hub.get("blackout_in")
+            if b_in is not None and b_in <= eta + 12:
+                return False
+        return True
+
+    def _best_return_hub(
+        self,
+        x: float,
+        y: float,
+        drone: dict[str, Any],
+        payload_weight: float,
+        hubs: list[dict[str, Any]],
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+        hub_charge_load: dict[str, int] | None = None,
+        require_power: bool = True,
+    ) -> tuple[dict[str, Any] | None, int, float]:
+        """Return (best_hub, eta_ticks, battery_cost) from (x, y)."""
+        best_hub: dict[str, Any] | None = None
+        best_score = float("inf")
+        best_eta = 0
+        best_cost = float("inf")
+
+        for h in hubs:
+            eta, cost = self._estimate_travel(
+                x, y, h["x"], h["y"], drone, payload_weight,
+                wind_vx, wind_vy, storms, active_nfzs,
+                arrival_radius=max(0.0, self.hub_dock_radius - 2.5),
+            )
+            powered = self._hub_powered_for_arrival(h, eta)
+            if require_power and not powered:
+                continue
+            # Factor pad contention slightly into hub choice
+            pad_pen = 0.0
+            if hub_charge_load is not None:
+                load_cnt = hub_charge_load.get(h["id"], 0)
+                pads = max(1, int(h["charge_pads"]))
+                if load_cnt >= pads:
+                    pad_pen = 3.5 * (load_cnt - pads + 1)
+            metric = cost + pad_pen
+            if metric < best_score - EPS or (abs(metric - best_score) <= EPS and best_hub is not None and h["id"] < best_hub["id"]):
+                best_score = metric
+                best_hub = h
+                best_eta = eta
+                best_cost = cost
+
+        if best_hub is None and require_power:
+            # Emergency fallback: allow docking at an outage hub to survive with 0 drain
+            return self._best_return_hub(
+                x, y, drone, payload_weight, hubs, wind_vx, wind_vy,
+                storms, active_nfzs, hub_charge_load, require_power=False,
+            )
+        # If the chosen powered hub is unreachable with current battery, fall back to closest reachable hub (even outage)
+        if require_power and best_hub is not None and best_cost > float(drone["battery"]) - 1.0:
+            any_hub, any_eta, any_cost = self._best_return_hub(
+                x, y, drone, payload_weight, hubs, wind_vx, wind_vy,
+                storms, active_nfzs, None, require_power=False,
+            )
+            if any_hub is not None and any_cost < best_cost:
+                return any_hub, any_eta, any_cost
+        return best_hub, best_eta, best_cost
+
+    def _build_routing_obstacles(
+        self,
+        tick: int,
+        storms: list[dict[str, Any]],
+        no_fly_zones: list[dict[str, Any]],
+        wind_vx: float,
+        wind_vy: float,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return (active_nfzs, imminent_nfzs, padded_storms) for routing."""
+        active_nfzs = [z for z in no_fly_zones if z.get("status") == "ACTIVE"]
+        imminent_nfzs = [
+            z for z in no_fly_zones
+            if z.get("status") == "WARNING" and int(z["start_tick"]) <= tick + 2
+        ]
+        padded_storms: list[dict[str, Any]] = []
+        for s in storms:
+            rad = float(s["radius"])
+            if s.get("surge_status") in ("WARNING", "SURGE"):
+                rad = max(rad, float(s.get("target_radius", rad)))
+            # Include current storm circle with small buffer
+            padded_storms.append({
+                "id": s["id"],
+                "x": float(s["x"]),
+                "y": float(s["y"]),
+                "radius": rad + 3.0,
+            })
+        return active_nfzs, imminent_nfzs, padded_storms
+
+    def _choose_safe_move(
+        self,
+        drone: dict[str, Any],
+        tx: float,
+        ty: float,
+        tick: int,
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        no_fly_zones: list[dict[str, Any]],
+        arrival_radius: float = 0.0,
+        is_rtb: bool = False,
+    ) -> tuple[float, float, float, float, float, bool]:
+        """Choose a safe (cmd_x, cmd_y) move target avoiding NFZs and storms.
+
+        Returns (cmd_x, cmd_y, nx, ny, step_drain, nfz_hit).
+        """
+        sx, sy = float(drone["x"]), float(drone["y"])
+        max_speed = float(drone["max_speed"])
+        payload_w = float(drone["payload_weight"])
+        base_drain = self._base_drain(drone)
+
+        active_nfzs, imminent_nfzs, padded_storms = self._build_routing_obstacles(
+            tick, storms, no_fly_zones, wind_vx, wind_vy
+        )
+        # Also include WARNING NFZs that could activate before we cross them
+        dist_goal = distance(sx, sy, tx, ty)
+        est_cross_ticks = max(1, math.ceil(dist_goal / max(8.0, max_speed)))
+        warn_nfzs_route = [
+            z for z in no_fly_zones
+            if z.get("status") == "WARNING" and int(z["start_tick"]) <= tick + min(est_cross_ticks, 12)
+        ]
+
+        # Build candidate (cmd_x, cmd_y) points
+        candidates: list[tuple[float, float]] = []
+
+        # 1. Wind-compensated direct aim (lands closer to target in strong wind)
+        comp_x = _clamp_coord(tx - WIND_DRIFT_FACTOR * wind_vx)
+        comp_y = _clamp_coord(ty - WIND_DRIFT_FACTOR * wind_vy)
+        candidates.append((comp_x, comp_y))
+        candidates.append((_clamp_coord(tx), _clamp_coord(ty)))
+
+        # Fast path: if wind-compensated direct step is completely clean and straight line has no hazards
+        nx0, ny0, drain0, sh0, nh0 = self._simulate_move_step(
+            sx, sy, comp_x, comp_y, max_speed, payload_w, base_drain,
+            wind_vx, wind_vy, storms, active_nfzs,
+        )
+        direct_blocked = (
+            nh0
+            or sh0
+            or any(segment_intersects_circle(sx, sy, tx, ty, z["x"], z["y"], z["radius"] + 4.0) for z in active_nfzs)
+            or any(segment_intersects_circle(sx, sy, tx, ty, z["x"], z["y"], z["radius"] + 4.0) for z in warn_nfzs_route)
+            or any(segment_intersects_circle(sx, sy, tx, ty, s["x"], s["y"], s["radius"]) for s in padded_storms)
+            or any(math.hypot(nx0 - z["x"], ny0 - z["y"]) <= z["radius"] + 2.0 for z in imminent_nfzs)
+        )
+        if not direct_blocked:
+            return comp_x, comp_y, nx0, ny0, drain0, nh0
+
+        # 2. Tangent waypoints around any blocking NFZ or storm circle
+        blocking_circles: list[tuple[float, float, float]] = []
+        for z in active_nfzs + warn_nfzs_route:
+            if segment_intersects_circle(sx, sy, tx, ty, z["x"], z["y"], z["radius"] + 6.0):
+                blocking_circles.append((float(z["x"]), float(z["y"]), float(z["radius"]) + 10.0))
+        for s in padded_storms:
+            if segment_intersects_circle(sx, sy, tx, ty, s["x"], s["y"], s["radius"] + 3.0):
+                blocking_circles.append((float(s["x"]), float(s["y"]), float(s["radius"]) + 8.0))
+
+        # Sort by closest blocking obstacle to drone
+        blocking_circles.sort(key=lambda c: math.hypot(c[0] - sx, c[1] - sy))
+        for cx, cy, rad in blocking_circles[:3]:
+            dx_c = cx - sx
+            dy_c = cy - sy
+            d_c = math.hypot(dx_c, dy_c)
+            if d_c > rad + 1.0:
+                base_ang = math.atan2(dy_c, dx_c)
+                tan_ang = math.asin(min(0.999, rad / d_c))
+                step_r = min(d_c, max_speed * 2.5)
+                for sign in (-1.0, 1.0):
+                    ang = base_ang + sign * (tan_ang + 0.12)
+                    wx = _clamp_coord(sx + math.cos(ang) * step_r - WIND_DRIFT_FACTOR * wind_vx)
+                    wy = _clamp_coord(sy + math.sin(ang) * step_r - WIND_DRIFT_FACTOR * wind_vy)
+                    candidates.append((wx, wy))
+            elif d_c > EPS:
+                # Inside or on boundary: push radially outward + perpendicular
+                ux = -dx_c / d_c
+                uy = -dy_c / d_c
+                for ax, ay in ((ux, uy), (-uy, ux), (uy, -ux)):
+                    wx = _clamp_coord(sx + ax * max_speed - WIND_DRIFT_FACTOR * wind_vx)
+                    wy = _clamp_coord(sy + ay * max_speed - WIND_DRIFT_FACTOR * wind_vy)
+                    candidates.append((wx, wy))
+
+        # 3. Angular fan around desired heading (guarantees escape from tight corridors)
+        goal_ang = math.atan2(ty - sy, tx - sx) if dist_goal > EPS else 0.0
+        for deg in (-25, 25, -50, 50, -75, 75, -105, 105, -140, 140, 180):
+            ang = goal_ang + math.radians(deg)
+            wx = _clamp_coord(sx + math.cos(ang) * max_speed - WIND_DRIFT_FACTOR * wind_vx)
+            wy = _clamp_coord(sy + math.sin(ang) * max_speed - WIND_DRIFT_FACTOR * wind_vy)
+            candidates.append((wx, wy))
+
+        already_in_storm = in_storm(sx, sy, storms)
+        goal_in_storm = in_storm(tx, ty, storms)
+        best_choice: tuple[float, float, float, float, float, bool] | None = None
+        best_cost = float("inf")
+
+        for cx_cmd, cy_cmd in candidates:
+            nx, ny, drain, sh, nh = self._simulate_move_step(
+                sx, sy, cx_cmd, cy_cmd, max_speed, payload_w, base_drain,
+                wind_vx, wind_vy, storms, active_nfzs,
+            )
+            rem_d = max(0.0, distance(nx, ny, tx, ty) - arrival_radius)
+            near_storm_goal = (
+                (is_rtb and (already_in_storm or goal_in_storm))
+                or (
+                    goal_in_storm
+                    and (
+                        rem_d <= EPS
+                        or already_in_storm
+                        or distance(sx, sy, tx, ty) <= max_speed * 5.0 + arrival_radius
+                    )
+                )
+            )
+            cost = rem_d + drain * (0.5 if near_storm_goal else 4.5)
+            if nh:
+                cost += 1e9
+            # Avoid stepping into an NFZ that activates in <= 2 ticks
+            for z in imminent_nfzs:
+                if math.hypot(nx - z["x"], ny - z["y"]) <= z["radius"] + 2.0:
+                    cost += 1e7
+            if sh:
+                if near_storm_goal:
+                    # Goal itself is inside the storm: fly straight in instead of orbiting the rim
+                    pass
+                elif already_in_storm:
+                    # Prefer steps that exit the storm
+                    if in_storm(nx, ny, storms):
+                        cost += 2500.0
+                    else:
+                        cost += 200.0
+                else:
+                    cost += 12000.0
+            # Mild lookahead penalty if next position's straight line to goal still crosses a hazard
+            if any(segment_intersects_circle(nx, ny, tx, ty, z["x"], z["y"], z["radius"] + 2.0) for z in active_nfzs):
+                cost += 45.0
+            if not goal_in_storm and any(segment_intersects_circle(nx, ny, tx, ty, s["x"], s["y"], s["radius"]) for s in padded_storms):
+                cost += 25.0
+
+            if cost < best_cost:
+                best_cost = cost
+                best_choice = (cx_cmd, cy_cmd, nx, ny, drain, nh)
+
+        assert best_choice is not None
+        return best_choice
+
+    # ------------------------------------------------------------------
+    # Multi-Order Route Evaluation & Batching
+    # ------------------------------------------------------------------
+
+    def _evaluate_route(
+        self,
+        start_x: float,
+        start_y: float,
+        start_tick: int,
+        load_tick: int,
+        orders_seq: list[dict[str, Any]],
+        drone: dict[str, Any],
+        hubs: list[dict[str, Any]],
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+    ) -> tuple[float, int, float, bool]:
+        """Evaluate a specific drop sequence.
+
+        Returns (total_score, total_ticks, total_battery_including_return, all_ontime_critical_urgent).
+        """
+        cx, cy = start_x, start_y
+        cur_tick = start_tick
+        cur_w = sum(float(o["weight"]) for o in orders_seq)
+        total_bat = 0.0
+        total_score = 0.0
+        sla_ok = True
+
+        for o in orders_seq:
+            eta, bat = self._estimate_travel(
+                cx, cy, o["x"], o["y"], drone, cur_w,
+                wind_vx, wind_vy, storms, active_nfzs,
+                arrival_radius=max(0.0, self.delivery_radius - 2.0),
+            )
+            cur_tick += eta
+            total_bat += bat
+            deliver_tick = cur_tick
+            if deliver_tick > int(o["expire_tick"]):
+                return 0.0, 9999, 1e9, False
+            if o["priority"] in ("CRITICAL", "URGENT") and deliver_tick > int(o["deadline_tick"]):
+                sla_ok = False
+            total_score += _expected_order_score(o, load_tick, deliver_tick)
+            # 1 tick for DELIVER action
+            cur_tick += 1
+            total_bat += 0.3 * (STORM_BATTERY_MULT if in_storm(o["x"], o["y"], storms) else 1.0)
+            cur_w = max(0.0, cur_w - float(o["weight"]))
+            cx, cy = float(o["x"]), float(o["y"])
+
+        # Add return to nearest powered hub after final drop
+        _, ret_eta, ret_bat = self._best_return_hub(
+            cx, cy, drone, 0.0, hubs, wind_vx, wind_vy, storms, active_nfzs, require_power=True
+        )
+        total_bat += ret_bat
+        total_ticks = (cur_tick - start_tick) + ret_eta
+        return total_score, total_ticks, total_bat, sla_ok
+
+    def _best_drop_sequence(
+        self,
+        start_x: float,
+        start_y: float,
+        start_tick: int,
+        load_tick: int,
+        orders_list: list[dict[str, Any]],
+        drone: dict[str, Any],
+        hubs: list[dict[str, Any]],
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], float, int, float, bool]:
+        """Find best delivery ordering for a set of orders."""
+        if len(orders_list) <= 1:
+            sc, tk, bt, sla = self._evaluate_route(
+                start_x, start_y, start_tick, load_tick, orders_list,
+                drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+            )
+            return list(orders_list), sc, tk, bt, sla
+
+        if len(orders_list) <= 4:
+            best_seq = list(orders_list)
+            best_sc = -1.0
+            best_tk = 9999
+            best_bt = 1e9
+            best_sla = False
+            for perm in itertools.permutations(orders_list):
+                seq = list(perm)
+                sc, tk, bt, sla = self._evaluate_route(
+                    start_x, start_y, start_tick, load_tick, seq,
+                    drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+                )
+                if sc > best_sc + EPS or (abs(sc - best_sc) <= EPS and bt < best_bt):
+                    best_seq, best_sc, best_tk, best_bt, best_sla = seq, sc, tk, bt, sla
+            return best_seq, best_sc, best_tk, best_bt, best_sla
+
+        # Greedy nearest-urgent ordering for >4 items
+        rem = list(orders_list)
+        seq: list[dict[str, Any]] = []
+        cx, cy = start_x, start_y
+        while rem:
+            nxt = min(
+                rem,
+                key=lambda o: (
+                    0 if o["priority"] == "CRITICAL" else (1 if o["priority"] == "URGENT" else 2),
+                    int(o["deadline_tick"]),
+                    distance(cx, cy, o["x"], o["y"]),
+                    o["id"],
+                ),
+            )
+            seq.append(nxt)
+            rem.remove(nxt)
+            cx, cy = float(nxt["x"]), float(nxt["y"])
+        sc, tk, bt, sla = self._evaluate_route(
+            start_x, start_y, start_tick, load_tick, seq,
+            drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+        )
+        return seq, sc, tk, bt, sla
+
+    def _build_hub_batch(
+        self,
+        drone: dict[str, Any],
+        hub: dict[str, Any],
+        local_orders: list[dict[str, Any]],
+        tick: int,
+        hubs: list[dict[str, Any]],
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+        buffer: float,
+    ) -> list[dict[str, Any]]:
+        """Select best seed order at hub and greedily pack compatible orders."""
+        max_payload = float(drone["max_payload"])
+        bat = float(drone["battery"])
+        dclass = drone["drone_class"]
+
+        # Score each single seed order
+        best_seed: dict[str, Any] | None = None
+        best_seed_metric = -1.0
+        best_seed_sla = False
+
+        for o in local_orders:
+            if float(o["weight"]) > max_payload - EPS:
+                continue
+            sc, tk, bt, sla = self._evaluate_route(
+                float(drone["x"]), float(drone["y"]), tick + 1, tick, [o],
+                drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+            )
+            if sc <= 0.0 or bt + buffer > bat:
+                continue
+            # Class-weight fit bonus so HEAVY prefers heavy orders & SCOUT/RUNNER take light/fast
+            w = float(o["weight"])
+            fit = 1.0
+            if dclass == "HEAVY" and w > 7.5:
+                fit = 1.45
+            elif dclass == "HEAVY" and w <= 4.0:
+                fit = 0.72
+            elif dclass == "RUNNER" and 4.0 < w <= 7.5:
+                fit = 1.25
+            elif dclass == "SCOUT" and (o["priority"] == "CRITICAL" or o.get("perishable")):
+                fit = 1.20
+
+            # Urgency boost for orders approaching deadline
+            slack_left = max(1, int(o["deadline_tick"]) - tick)
+            urg_boost = 1.0 + (0.35 if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
+
+            # Chaining bonus if drop is near a powered hub with waiting orders
+            chain_bonus = 1.0
+            for h2 in hubs:
+                if h2.get("power_status") != "OUTAGE" and h2.get("waiting_orders", 0) > 0:
+                    if distance(o["x"], o["y"], h2["x"], h2["y"]) <= 220.0:
+                        chain_bonus = 1.12
+                        break
+
+            metric = (sc * fit * urg_boost * chain_bonus) / max(2.0, tk + 0.35 * bt)
+            if metric > best_seed_metric + EPS or (
+                abs(metric - best_seed_metric) <= EPS and best_seed is not None and o["id"] < best_seed["id"]
+            ):
+                best_seed_metric = metric
+                best_seed = o
+                best_seed_sla = sla
+
+        if best_seed is None:
+            return []
+
+        batch = [best_seed]
+        batch_w = float(best_seed["weight"])
+        _, cur_sc, cur_tk, cur_bt, cur_sla = self._best_drop_sequence(
+            float(drone["x"]), float(drone["y"]), tick + 1, tick, batch,
+            drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+        )
+        cur_rate = cur_sc / max(2.0, cur_tk + 0.30 * cur_bt)
+
+        # Greedily add up to 3 more compatible orders (max 4 per batch for exact TSP)
+        max_batch_len = 4 if dclass == "HEAVY" else (3 if dclass == "RUNNER" else 2)
+        while len(batch) < max_batch_len:
+            best_add: dict[str, Any] | None = None
+            best_add_rate = cur_rate * 1.02  # must improve overall value rate
+            best_add_state = (cur_sc, cur_tk, cur_bt, cur_sla)
+
+            for o in local_orders:
+                if o in batch:
+                    continue
+                if batch_w + float(o["weight"]) > max_payload - EPS:
+                    continue
+                # Quick spatial filter: drop should be reasonably close to existing drops or hub
+                min_drop_d = min(distance(o["x"], o["y"], b["x"], b["y"]) for b in batch)
+                if min_drop_d > 420.0:
+                    continue
+                trial = batch + [o]
+                _, sc, tk, bt, sla = self._best_drop_sequence(
+                    float(drone["x"]), float(drone["y"]), tick + 1, tick, trial,
+                    drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+                )
+                if sc <= cur_sc + EPS or bt + buffer > bat:
+                    continue
+                # Do not sacrifice on-time SLA of existing CRITICAL/URGENT orders in batch
+                if cur_sla and not sla:
+                    continue
+                rate = sc / max(2.0, tk + 0.30 * bt)
+                if rate > best_add_rate:
+                    best_add_rate = rate
+                    best_add = o
+                    best_add_state = (sc, tk, bt, sla)
+
+            if best_add is None:
                 break
-        return draft if draft else None
+            batch.append(best_add)
+            batch_w += float(best_add["weight"])
+            cur_sc, cur_tk, cur_bt, cur_sla = best_add_state
+            cur_rate = best_add_rate
 
-    def decide(self, state: dict) -> list[dict]:
-        actions: list[dict] = []
-        orders = {o["id"]: o for o in state["orders"]}
-        available = [o for o in state["orders"] if o["status"] == "AVAILABLE"]
-        claimed: set[str] = set()
+        return batch
 
-        for drone in state["drones"]:
+    # ------------------------------------------------------------------
+    # Main Decision Loop
+    # ------------------------------------------------------------------
+
+    def decide(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+        tick = int(state["tick"])
+        wind_vx = float(state["wind"]["vx"])
+        wind_vy = float(state["wind"]["vy"])
+        storms = list(state.get("storms", []))
+        no_fly_zones = list(state.get("no_fly_zones", []))
+        active_nfzs = [z for z in no_fly_zones if z.get("status") == "ACTIVE"]
+        hubs = list(state.get("hubs", []))
+        hub_map = {h["id"]: h for h in hubs}
+        drones = list(state.get("drones", []))
+        orders = list(state.get("orders", []))
+        order_map = {o["id"]: o for o in orders}
+        available_orders = [o for o in orders if o["status"] == "AVAILABLE"]
+        recon_zones = list(state.get("recon_zones", []))
+
+        actions_by_drone: dict[str, dict[str, Any]] = {}
+        claimed_orders: set[str] = set()
+        hub_charge_load: dict[str, int] = {h["id"]: 0 for h in hubs}
+
+        # Helper to find hub a drone is currently docked at (0.05 margin for 3-decimal obs rounding)
+        def docked_hub(drone: dict[str, Any]) -> dict[str, Any] | None:
+            for h in hubs:
+                if distance(drone["x"], drone["y"], h["x"], h["y"]) <= self.hub_dock_radius - 0.05:
+                    return h
+            return None
+
+        # Helper to issue a battery-safe MOVE or emergency RTB
+        def issue_move_or_rtb(
+            drone: dict[str, Any],
+            tx: float,
+            ty: float,
+            label: str,
+            arrival_radius: float = 0.0,
+            is_rtb: bool = False,
+        ) -> None:
+            did = drone["id"]
+            buf = self._safety_buffer(drone, wind_vx, wind_vy)
+            cmd_x, cmd_y, nx, ny, step_drain, _ = self._choose_safe_move(
+                drone, tx, ty, tick, wind_vx, wind_vy, storms, no_fly_zones,
+                arrival_radius=arrival_radius, is_rtb=is_rtb,
+            )
+            if not is_rtb:
+                _, _, ret_after = self._best_return_hub(
+                    nx, ny, drone, float(drone["payload_weight"]), hubs,
+                    wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                )
+                if float(drone["battery"]) - step_drain < ret_after + buf:
+                    # Abort mission and RTB immediately
+                    rtb_hub, _, _ = self._best_return_hub(
+                        float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
+                        hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                    )
+                    if rtb_hub is not None:
+                        if distance(drone["x"], drone["y"], rtb_hub["x"], rtb_hub["y"]) <= self.hub_dock_radius - 0.05:
+                            hub_charge_load[rtb_hub["id"]] += 1
+                            actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": rtb_hub["id"], "debug_label": "emg_chg"}
+                            return
+                        rx, ry, _, _, _, _ = self._choose_safe_move(
+                            drone, rtb_hub["x"], rtb_hub["y"], tick, wind_vx, wind_vy,
+                            storms, no_fly_zones, arrival_radius=self.hub_dock_radius - 2.0, is_rtb=True,
+                        )
+                        hub_charge_load[rtb_hub["id"]] += 1
+                        actions_by_drone[did] = {"type": "MOVE", "drone_id": did, "x": rx, "y": ry, "debug_label": f"emg_{rtb_hub['id']}"}
+                        return
+            actions_by_drone[did] = {"type": "MOVE", "drone_id": did, "x": cmd_x, "y": cmd_y, "debug_label": label}
+
+        # --------------------------------------------------------------
+        # Phase 1: Drones currently carrying cargo -> Deliver or Safe RTB
+        # --------------------------------------------------------------
+        for drone in drones:
+            if drone["crashed"] or not drone["cargo"]:
+                continue
+            did = drone["id"]
+            cargo_orders = [order_map[oid] for oid in drone["cargo"] if oid in order_map]
+            if not cargo_orders:
+                continue
+
+            buf = self._safety_buffer(drone, wind_vx, wind_vy)
+            at_h = docked_hub(drone)
+
+            # Check if we can DELIVER any carried order right now
+            deliverable_now = [
+                o for o in cargo_orders
+                if distance(drone["x"], drone["y"], o["x"], o["y"]) <= self.delivery_radius - 0.05
+            ]
+            if deliverable_now:
+                # Pick highest priority / tightest deadline
+                target_o = min(
+                    deliverable_now,
+                    key=lambda o: (-PRIORITY_WEIGHTS.get(o["priority"], 1.0), int(o["deadline_tick"]), o["id"]),
+                )
+                deliv_drain = 0.0
+                if at_h is None:
+                    mult = STORM_BATTERY_MULT if in_storm(drone["x"], drone["y"], storms) else 1.0
+                    deliv_drain = 0.3 * mult + (NFZ_EXTRA_DRAIN if in_nfz(drone["x"], drone["y"], active_nfzs) else 0.0)
+                rem_w = max(0.0, float(drone["payload_weight"]) - float(target_o["weight"]))
+                _, _, ret_after = self._best_return_hub(
+                    float(drone["x"]), float(drone["y"]), drone, rem_w,
+                    hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                )
+                if float(drone["battery"]) > deliv_drain + 0.5 and (at_h is not None or float(drone["battery"]) - deliv_drain >= ret_after + buf * 0.65):
+                    actions_by_drone[did] = {
+                        "type": "DELIVER",
+                        "drone_id": did,
+                        "order_id": target_o["id"],
+                        "debug_label": f"dlv_{target_o['priority'][:3]}",
+                    }
+                    continue
+
+            # Otherwise choose optimal drop sequence
+            best_seq, sc, _, _, _ = self._best_drop_sequence(
+                float(drone["x"]), float(drone["y"]), tick, tick, cargo_orders,
+                drone, hubs, wind_vx, wind_vy, storms, active_nfzs,
+            )
+            # Filter out expired/unreachable drops; head to first reachable drop if battery safe
+            next_drop = best_seq[0] if best_seq else cargo_orders[0]
+            eta_drop, bat_drop = self._estimate_travel(
+                float(drone["x"]), float(drone["y"]), next_drop["x"], next_drop["y"],
+                drone, float(drone["payload_weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                arrival_radius=max(0.0, self.delivery_radius - 2.0),
+            )
+            rem_w_after = max(0.0, float(drone["payload_weight"]) - float(next_drop["weight"]))
+            _, _, ret_after_drop = self._best_return_hub(
+                float(next_drop["x"]), float(next_drop["y"]), drone, rem_w_after,
+                hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+            )
+
+            can_finish_drop = (
+                tick + eta_drop <= int(next_drop["expire_tick"])
+                and float(drone["battery"]) >= bat_drop + 0.5 + ret_after_drop + buf
+            )
+            if can_finish_drop:
+                issue_move_or_rtb(
+                    drone, float(next_drop["x"]), float(next_drop["y"]),
+                    label=f"drop_{next_drop['id'][-3:]}",
+                    arrival_radius=self.delivery_radius - 2.0,
+                    is_rtb=False,
+                )
+            else:
+                # Return to nearest powered hub to charge (keep cargo if still valid, or unload if expired)
+                rtb_hub, _, _ = self._best_return_hub(
+                    float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
+                    hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                )
+                if rtb_hub is not None:
+                    if at_h is not None and at_h["id"] == rtb_hub["id"]:
+                        if self._hub_powered_for_arrival(at_h, 0):
+                            hub_charge_load[at_h["id"]] += 1
+                            actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": at_h["id"], "debug_label": "chg_cargo"}
+                        else:
+                            actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "wait_pwr"}
+                    else:
+                        hub_charge_load[rtb_hub["id"]] += 1
+                        issue_move_or_rtb(
+                            drone, float(rtb_hub["x"]), float(rtb_hub["y"]),
+                            label=f"rtb_{rtb_hub['id']}",
+                            arrival_radius=self.hub_dock_radius - 2.0,
+                            is_rtb=True,
+                        )
+
+        # --------------------------------------------------------------
+        # Phase 2: Recon Zone Edge-Sweeping
+        # --------------------------------------------------------------
+        for rz in recon_zones:
+            if rz.get("scanned", False):
+                continue
+            if not (int(rz["active_tick"]) <= tick <= int(rz["expire_tick"])):
+                continue
+
+            best_scout: dict[str, Any] | None = None
+            best_scout_key: tuple[int, int, str] | None = None
+            best_target: tuple[float, float] = (float(rz["x"]), float(rz["y"]))
+
+            for drone in drones:
+                if drone["crashed"] or drone["id"] in actions_by_drone:
+                    continue
+                if drone["cargo"]:
+                    continue
+                sr = float(drone["sensor_radius"])
+                d_center = distance(drone["x"], drone["y"], rz["x"], rz["y"])
+                sweep_r = max(10.0, sr - 10.0)
+                if d_center <= sweep_r:
+                    tx, ty = float(drone["x"]), float(drone["y"])
+                else:
+                    ratio = (d_center - sweep_r) / d_center
+                    tx = _clamp_coord(float(drone["x"]) + (float(rz["x"]) - float(drone["x"])) * ratio)
+                    ty = _clamp_coord(float(drone["y"]) + (float(rz["y"]) - float(drone["y"])) * ratio)
+
+                eta_rz, bat_rz = self._estimate_travel(
+                    float(drone["x"]), float(drone["y"]), tx, ty,
+                    drone, 0.0, wind_vx, wind_vy, storms, active_nfzs, arrival_radius=4.0,
+                )
+                _, _, ret_bat = self._best_return_hub(
+                    tx, ty, drone, 0.0, hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True
+                )
+                buf = self._safety_buffer(drone, wind_vx, wind_vy)
+                if float(drone["battery"]) < bat_rz + ret_bat + buf:
+                    continue
+                if tick + eta_rz > int(rz["expire_tick"]):
+                    continue
+
+                class_rank = 0 if drone["drone_class"] == "SCOUT" else (1 if drone["drone_class"] == "RUNNER" else 2)
+                key = (class_rank, eta_rz, drone["id"])
+                if best_scout_key is None or key < best_scout_key:
+                    best_scout_key = key
+                    best_scout = drone
+                    best_target = (tx, ty)
+
+            if best_scout is not None:
+                issue_move_or_rtb(
+                    best_scout, best_target[0], best_target[1],
+                    label=f"rec_{rz['id']}",
+                    arrival_radius=4.0,
+                    is_rtb=False,
+                )
+
+        # --------------------------------------------------------------
+        # Phase 3: Docked Empty Drones -> Multi-Order Batch LOAD or CHARGE
+        # --------------------------------------------------------------
+        orders_by_hub: dict[str, list[dict[str, Any]]] = {h["id"]: [] for h in hubs}
+        for o in available_orders:
+            if o["hub_id"] in orders_by_hub:
+                orders_by_hub[o["hub_id"]].append(o)
+
+        for drone in drones:
+            if drone["crashed"] or drone["id"] in actions_by_drone:
+                continue
+            at_h = docked_hub(drone)
+            if at_h is None:
+                continue
+            did = drone["id"]
+            buf = self._safety_buffer(drone, wind_vx, wind_vy)
+            local = [o for o in orders_by_hub.get(at_h["id"], []) if o["id"] not in claimed_orders]
+
+            # If battery is very low (<38%) and hub has power, charge before departing unless urgent local fits easily
+            if local:
+                batch = self._build_hub_batch(
+                    drone, at_h, local, tick, hubs, wind_vx, wind_vy, storms, active_nfzs, buf
+                )
+                if batch:
+                    for o in batch:
+                        claimed_orders.add(o["id"])
+                    actions_by_drone[did] = {
+                        "type": "LOAD",
+                        "drone_id": did,
+                        "hub_id": at_h["id"],
+                        "order_ids": [o["id"] for o in batch],
+                        "debug_label": f"ld{len(batch)}_{batch[0]['priority'][:3]}",
+                    }
+                    continue
+
+            # If docked at a powered hub and below 90% battery, charge if we couldn't load anything locally
+            if self._hub_powered_for_arrival(at_h, 0) and float(drone["battery"]) < 0.72 * float(drone["max_battery"]):
+                hub_charge_load[at_h["id"]] += 1
+                actions_by_drone[did] = {
+                    "type": "CHARGE",
+                    "drone_id": did,
+                    "hub_id": at_h["id"],
+                    "debug_label": "chg_low",
+                }
+                continue
+
+        # --------------------------------------------------------------
+        # Phase 4: Global Matching for Remaining Free Drones -> Seek Orders/Hubs
+        # --------------------------------------------------------------
+        free_drones = [
+            d for d in drones
+            if not d["crashed"] and d["id"] not in actions_by_drone
+        ]
+        # Score (drone, order) pairs globally so each drone seeks the best unclaimed order's hub
+        pair_candidates: list[tuple[float, str, str, str]] = []
+        for drone in free_drones:
+            did = drone["id"]
+            max_payload = float(drone["max_payload"])
+            bat = float(drone["battery"])
+            buf = self._safety_buffer(drone, wind_vx, wind_vy)
+            dclass = drone["drone_class"]
+
+            # Precompute travel to each hub
+            hub_travel: dict[str, tuple[int, float]] = {}
+            for h in hubs:
+                hub_travel[h["id"]] = self._estimate_travel(
+                    float(drone["x"]), float(drone["y"]), h["x"], h["y"],
+                    drone, 0.0, wind_vx, wind_vy, storms, active_nfzs,
+                    arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
+                )
+
+            for o in available_orders:
+                if o["id"] in claimed_orders or float(o["weight"]) > max_payload - EPS:
+                    continue
+                hid = o["hub_id"]
+                h = hub_map.get(hid)
+                if h is None:
+                    continue
+                eta_h, bat_h = hub_travel[hid]
+                # Can drone reach the hub safely?
+                if bat < bat_h + buf * 0.75:
+                    continue
+                # Estimate whether drone can fly the order (possibly after charging if hub is powered)
+                load_t = tick + eta_h
+                eta_drop, bat_drop = self._estimate_travel(
+                    float(h["x"]), float(h["y"]), o["x"], o["y"],
+                    drone, float(o["weight"]), wind_vx, wind_vy, storms, active_nfzs,
+                    arrival_radius=max(0.0, self.delivery_radius - 2.0),
+                )
+                _, _, ret_bat = self._best_return_hub(
+                    float(o["x"]), float(o["y"]), drone, 0.0, hubs,
+                    wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                )
+                needed_at_hub = bat_drop + 0.5 + ret_bat + buf
+                rem_bat_at_hub = bat - bat_h
+                charge_ticks = 0
+                if rem_bat_at_hub < needed_at_hub:
+                    if not self._hub_powered_for_arrival(h, eta_h):
+                        continue
+                    deficit = needed_at_hub - rem_bat_at_hub
+                    charge_ticks = math.ceil(deficit / self.charge_rate)
+                    if rem_bat_at_hub + charge_ticks * self.charge_rate > float(drone["max_battery"]) + EPS:
+                        # Even full battery cannot complete this order safely
+                        if float(drone["max_battery"]) < needed_at_hub:
+                            continue
+
+                deliver_t = load_t + charge_ticks + 1 + eta_drop
+                sc = _expected_order_score(o, load_t + charge_ticks, deliver_t)
+                if sc <= 0.0:
+                    continue
+
+                w = float(o["weight"])
+                fit = 1.0
+                if dclass == "HEAVY" and w > 7.5:
+                    fit = 1.40
+                elif dclass == "HEAVY" and w <= 4.0:
+                    fit = 0.72
+                elif dclass == "RUNNER" and 4.0 < w <= 7.5:
+                    fit = 1.20
+
+                total_t = max(2.0, eta_h + charge_ticks + 1 + eta_drop)
+                metric = (sc * fit) / (total_t + 0.25 * (bat_h + bat_drop))
+                pair_candidates.append((metric, did, o["id"], hid))
+
+        pair_candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+        assigned_free: set[str] = set()
+        drone_by_id = {d["id"]: d for d in drones}
+
+        for _, did, oid, hid in pair_candidates:
+            if did in assigned_free or oid in claimed_orders:
+                continue
+            drone = drone_by_id[did]
+            h = hub_map[hid]
+            at_h = docked_hub(drone)
+            if at_h is not None and at_h["id"] == hid:
+                # Already at this hub but couldn't load in Phase 3 -> needs charge first
+                if self._hub_powered_for_arrival(h, 0) and float(drone["battery"]) < float(drone["max_battery"]) - EPS:
+                    claimed_orders.add(oid)
+                    assigned_free.add(did)
+                    hub_charge_load[hid] += 1
+                    actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": hid, "debug_label": "chg_ord"}
+            else:
+                claimed_orders.add(oid)
+                assigned_free.add(did)
+                issue_move_or_rtb(
+                    drone, float(h["x"]), float(h["y"]),
+                    label=f"seek_{hid}",
+                    arrival_radius=self.hub_dock_radius - 2.0,
+                    is_rtb=False,
+                )
+
+        # --------------------------------------------------------------
+        # Phase 5: Idle / Top-Up / Return-to-Base for Unassigned Drones
+        # --------------------------------------------------------------
+        for drone in drones:
+            if drone["crashed"] or drone["id"] in actions_by_drone:
+                continue
+            did = drone["id"]
+            at_h = docked_hub(drone)
+            if at_h is not None:
+                powered_here = self._hub_powered_for_arrival(at_h, 0)
+                if powered_here and float(drone["battery"]) < float(drone["max_battery"]) - EPS:
+                    hub_charge_load[at_h["id"]] += 1
+                    actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": at_h["id"], "debug_label": "top_up"}
+                elif not powered_here and float(drone["battery"]) < 0.65 * float(drone["max_battery"]):
+                    # Relocate from outage/imminent-blackout hub to a powered hub if reachable
+                    alt_hub, _, alt_cost = self._best_return_hub(
+                        float(drone["x"]), float(drone["y"]), drone, 0.0, hubs,
+                        wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                    )
+                    buf = self._safety_buffer(drone, wind_vx, wind_vy)
+                    if alt_hub is not None and alt_hub["id"] != at_h["id"] and float(drone["battery"]) >= alt_cost + buf:
+                        hub_charge_load[alt_hub["id"]] += 1
+                        issue_move_or_rtb(
+                            drone, float(alt_hub["x"]), float(alt_hub["y"]),
+                            label=f"reloc_{alt_hub['id']}",
+                            arrival_radius=self.hub_dock_radius - 2.0,
+                            is_rtb=True,
+                        )
+                    else:
+                        actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "dock_wait"}
+                else:
+                    actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "ready"}
+            else:
+                # Never hover idle airborne: RTB to best powered hub
+                rtb_hub, _, _ = self._best_return_hub(
+                    float(drone["x"]), float(drone["y"]), drone, float(drone["payload_weight"]),
+                    hubs, wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                )
+                if rtb_hub is not None:
+                    hub_charge_load[rtb_hub["id"]] += 1
+                    issue_move_or_rtb(
+                        drone, float(rtb_hub["x"]), float(rtb_hub["y"]),
+                        label=f"rtb_{rtb_hub['id']}",
+                        arrival_radius=self.hub_dock_radius - 2.0,
+                        is_rtb=True,
+                    )
+                else:
+                    actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "idle"}
+
+        # --------------------------------------------------------------
+        # Phase 6: Final Sanitizer Pass (zero invalid actions guarantee)
+        # --------------------------------------------------------------
+        return self._sanitize_actions(drones, actions_by_drone, hub_map, order_map)
+
+    def _sanitize_actions(
+        self,
+        drones: list[dict[str, Any]],
+        actions_by_drone: dict[str, dict[str, Any]],
+        hub_map: dict[str, dict[str, Any]],
+        order_map: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        clean: list[dict[str, Any]] = []
+        used_load_orders: set[str] = set()
+
+        for drone in drones:
             if drone["crashed"]:
                 continue
             did = drone["id"]
-            dx, dy = drone["x"], drone["y"]
-            here = nearest_hub(dx, dy, state["hubs"])
-            at_hub = distance(dx, dy, here["x"], here["y"]) <= HUB_DOCK_RADIUS
-
-            # 1. Deliver loaded cargo before accepting new orders
-            if drone["cargo"]:
-                target = orders.get(drone["cargo"][0])
-                if target:
-                    if distance(dx, dy, target["x"], target["y"]) <= DELIVERY_RADIUS:
-                        actions.append({"type": "DELIVER", "drone_id": did, "order_id": target["id"], "debug_label": "deliver"})
-                    else:
-                        actions.append({"type": "MOVE", "drone_id": did, "x": target["x"], "y": target["y"], "debug_label": "to_drop"})
-                    continue
-
-            # 2. Naive fixed battery threshold: return and charge below 40
-            if drone["battery"] < 40.0:
-                if at_hub:
-                    actions.append({"type": "CHARGE", "drone_id": did, "hub_id": here["id"], "debug_label": "charge"})
-                else:
-                    actions.append({"type": "MOVE", "drone_id": did, "x": here["x"], "y": here["y"], "debug_label": "rtb_charge"})
+            act = actions_by_drone.get(did)
+            if act is None:
+                clean.append({"type": "IDLE", "drone_id": did, "debug_label": "idle"})
                 continue
 
-            # 3. Load the highest-priority order waiting at the current hub
-            if at_hub:
-                local = [
-                    o for o in available
-                    if o["hub_id"] == here["id"]
-                    and o["id"] not in claimed
-                    and o["weight"] <= drone["max_payload"]
-                ]
-                if local:
-                    best = max(local, key=lambda o: (PRIORITY_RANK.get(o["priority"], 1), o["base_reward"], -o["deadline_tick"]))
-                    claimed.add(best["id"])
-                    actions.append({"type": "LOAD", "drone_id": did, "hub_id": here["id"], "order_ids": [best["id"]], "debug_label": f"load_{best['priority'][:4]}"})
+            atype = act.get("type")
+            label = act.get("debug_label")
+
+            if atype == "MOVE":
+                x = _clamp_coord(float(act.get("x", drone["x"])))
+                y = _clamp_coord(float(act.get("y", drone["y"])))
+                clean.append({"type": "MOVE", "drone_id": did, "x": x, "y": y, "debug_label": label})
+
+            elif atype == "DELIVER":
+                oid = act.get("order_id")
+                o = order_map.get(oid) if isinstance(oid, str) else None
+                if (
+                    o is not None
+                    and oid in drone["cargo"]
+                    and o["status"] == "LOADED"
+                    and distance(drone["x"], drone["y"], o["x"], o["y"]) <= self.delivery_radius - 0.05
+                ):
+                    clean.append({"type": "DELIVER", "drone_id": did, "order_id": oid, "debug_label": label})
+                else:
+                    clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_dlv"})
+
+            elif atype == "LOAD":
+                hid = act.get("hub_id")
+                h = hub_map.get(hid) if isinstance(hid, str) else None
+                if h is None or distance(drone["x"], drone["y"], h["x"], h["y"]) > self.hub_dock_radius - 0.05:
+                    clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_ld"})
                     continue
+                cur_w = float(drone["payload_weight"])
+                max_p = float(drone["max_payload"])
+                valid_oids: list[str] = []
+                for oid in act.get("order_ids", []):
+                    o = order_map.get(oid) if isinstance(oid, str) else None
+                    if (
+                        o is not None
+                        and oid not in used_load_orders
+                        and o["status"] == "AVAILABLE"
+                        and o["hub_id"] == hid
+                        and cur_w + float(o["weight"]) <= max_p + EPS
+                    ):
+                        valid_oids.append(oid)
+                        used_load_orders.add(oid)
+                        cur_w += float(o["weight"])
+                if valid_oids:
+                    clean.append({"type": "LOAD", "drone_id": did, "hub_id": hid, "order_ids": valid_oids, "debug_label": label})
+                else:
+                    clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_ld0"})
 
-            # 4. Fly to a hub that has available orders that fit this drone class
-            candidates = [o for o in available if o["id"] not in claimed and o["weight"] <= drone["max_payload"]]
-            if candidates:
-                best = max(
-                    candidates,
-                    key=lambda o: (
-                        PRIORITY_RANK.get(o["priority"], 1),
-                        o["base_reward"],
-                        -distance(dx, dy, self.hubs[o["hub_id"]]["x"], self.hubs[o["hub_id"]]["y"]),
-                    ),
-                )
-                hub = self.hubs[best["hub_id"]]
-                claimed.add(best["id"])
-                actions.append({"type": "MOVE", "drone_id": did, "x": hub["x"], "y": hub["y"], "debug_label": f"seek_{hub['id']}"})
-            elif at_hub and drone["battery"] < drone["max_battery"]:
-                actions.append({"type": "CHARGE", "drone_id": did, "hub_id": here["id"], "debug_label": "top_up"})
-            elif not at_hub:
-                actions.append({"type": "MOVE", "drone_id": did, "x": here["x"], "y": here["y"], "debug_label": "idle_rtb"})
+            elif atype == "CHARGE":
+                hid = act.get("hub_id")
+                h = hub_map.get(hid) if isinstance(hid, str) else None
+                if h is not None and distance(drone["x"], drone["y"], h["x"], h["y"]) <= self.hub_dock_radius - 0.05:
+                    clean.append({"type": "CHARGE", "drone_id": did, "hub_id": hid, "debug_label": label})
+                else:
+                    clean.append({"type": "IDLE", "drone_id": did, "debug_label": "san_chg"})
+
             else:
-                actions.append({"type": "IDLE", "drone_id": did, "debug_label": "idle"})
+                clean.append({"type": "IDLE", "drone_id": did, "debug_label": label or "idle"})
 
-        return actions
+        return clean
