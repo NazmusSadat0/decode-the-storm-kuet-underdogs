@@ -1,11 +1,14 @@
-"""v1 SkyFleetController for Decode the Storm.
+"""SkyFleetController for Decode the Storm (Final Submission Build).
 
-Features:
-- Adaptive, deterministic fleet drafting (HEAVY -> RUNNER -> SCOUT) weighted by hub charge pads
-- Exact movement, wind-drift, storm, and NFZ physics prediction with tangent/angular detour routing
-- Strict battery safety gating (zero crashes) with blackout-aware hub selection & pad balancing
-- Efficient recon zone edge-sweeping using sensor_radius
-- Value-per-tick global task assignment, multi-order batching, and optimal drop sequencing
+Architecture:
+- Adaptive, deterministic fleet drafting (HEAVY -> RUNNER -> SCOUT) weighted by hub charge pads,
+  with micro-budget optimization for small fleets.
+- Exact analytical wind-compensated steering (_wind_aim) with rim-landing for drops & hubs.
+- Exact segment-circle storm overlap & wind-forecast-aware RTB estimator (_safe_rtb_battery)
+  plus 3-tier hard-filtered reachable RTB and per-tick emergency override (0 crashes).
+- Charging-time-aware unified global auction with reservation & pad-queue-aware hub selection.
+- Feasibility-gated forward-hub relay (UNLOAD / pit-stop hybrid), multi-order batching,
+  recon edge-sweeping, and crash-proof endgame no-RTB optimization.
 """
 
 from __future__ import annotations
@@ -122,7 +125,6 @@ class SkyFleetController:
             d["id"]: float(DRONE_SPECS[d["drone_class"]]["base_drain"])
             for d in config.get("drones", [])
         }
-        self.recon_assignments: dict[str, str] = {}
         self.relay_targets: dict[str, str] = {}
         # Rim-landing radii & safety buffer scale (verified 0 crashes across 16 mirrored maps)
         self.rim_drop = self.delivery_radius - 0.6
