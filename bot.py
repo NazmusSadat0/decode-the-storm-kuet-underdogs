@@ -6,7 +6,8 @@ Architecture:
 - Exact analytical wind-compensated steering (_wind_aim) with rim-landing for drops & hubs.
 - Exact segment-circle storm overlap & wind-forecast-aware RTB estimator (_safe_rtb_battery)
   plus 3-tier hard-filtered reachable RTB and per-tick emergency override (0 crashes).
-- Charging-time-aware unified global auction with reservation & pad-queue-aware hub selection.
+- Charging-time-aware unified VRP multi-order bundle auction (1..4-order permutation-TSP
+  corridor bundles + exact score-per-true-tick valuation with efficiency credit & post-win fill).
 - Feasibility-gated forward-hub relay (UNLOAD / pit-stop hybrid), multi-order batching,
   recon edge-sweeping, and crash-proof endgame no-RTB optimization.
 """
@@ -132,7 +133,7 @@ class SkyFleetController:
         self.buf_scale = 0.75
         self.relay_mode = "hybrid"  # "none" | "unload" | "pitstop" | "hybrid"
         self.endgame_win = 26
-        # Core planning weights (general, tuned across 20 public + mirrored maps)
+        # Core planning weights (general, tuned across 32 public + mirrored + stress maps)
         self.bat_weight = 0.25
         self.urg_boost_val = 0.40
         self.stay_bonus_val = 1.15
@@ -142,6 +143,19 @@ class SkyFleetController:
         self.chain_demand_w = 5.0
         self.reserve_chg_ticks = 2
         self.seek_ret_w = 0.0
+        # VRP bundle auction & fleet mix parameters
+        self.alpha_bat = 0.5
+        self.eff_work_w = 3.0
+        self.bundle_corridor_cos = 0.20
+        self.bundle_pair_max = 18
+        self.bundle_triple_max = 14
+        self.bundle_quad_max = 8
+        self.bundle_synergy = 0.0
+        self.post_win_fill = True
+        self.post_win_rate_floor = 0.72
+        self.fleet_heavy_share = 0.15
+        self.fleet_runner_share = 0.45
+        self.fleet_min_scouts_upgrade = 2
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
         """Draft a high-throughput fleet ordered HEAVY -> RUNNER -> SCOUT."""
@@ -156,10 +170,10 @@ class SkyFleetController:
         cost_r = int(DRONE_SPECS["RUNNER"]["cost"])
         cost_s = int(DRONE_SPECS["SCOUT"]["cost"])
 
-        # High-throughput budget allocation: ~15% HEAVY (for >7.5kg), ~45% RUNNER core, rest SCOUTs
+        # High-throughput budget allocation: configurable HEAVY/RUNNER shares, rest SCOUTs
         heavy_count = 0
         if budget >= cost_h + cost_s:
-            heavy_count = max(1, min(max_size, int(budget * 0.15 + EPS) // cost_h))
+            heavy_count = max(1, min(max_size, int(budget * self.fleet_heavy_share + EPS) // cost_h))
 
         # Guarantee at least 1 SCOUT (2 if recon zones exist on multi-hub or large-budget maps)
         min_scouts = 2 if (recon_zones and (len(hubs) >= 2 or budget >= 900)) else 1
@@ -168,7 +182,7 @@ class SkyFleetController:
         while min_scouts > 1 and (heavy_count * cost_h + min_scouts * cost_s > budget or heavy_count + min_scouts > max_size):
             min_scouts -= 1
 
-        runner_target = max(1, int(budget * 0.45 + EPS) // cost_r)
+        runner_target = max(1, int(budget * self.fleet_runner_share + EPS) // cost_r)
         rem_budget = budget - heavy_count * cost_h - min_scouts * cost_s
         rem_slots = max_size - heavy_count - min_scouts
 
@@ -184,8 +198,8 @@ class SkyFleetController:
             rem_budget -= cost_s
             rem_slots -= 1
 
-        # Upgrade SCOUT -> RUNNER with leftover >= $30 while keeping >= 2 SCOUTs
-        while rem_budget >= (cost_r - cost_s) and scout_count > max(2, min_scouts):
+        # Upgrade SCOUT -> RUNNER with leftover >= $30 while keeping >= fleet_min_scouts_upgrade SCOUTs
+        while rem_budget >= (cost_r - cost_s) and scout_count > max(self.fleet_min_scouts_upgrade, min_scouts):
             scout_count -= 1
             runner_count += 1
             rem_budget -= (cost_r - cost_s)
@@ -1061,6 +1075,176 @@ class SkyFleetController:
 
         return batch, cur_sc, cur_tk, cur_bt
 
+    def _evaluate_bundle(
+        self,
+        drone: dict[str, Any],
+        hub: dict[str, Any],
+        order_tuple: tuple[dict[str, Any], ...],
+        eta_h: int,
+        bat_h: float,
+        tick: int,
+        hubs: list[dict[str, Any]],
+        wind_vx: float,
+        wind_vy: float,
+        storms: list[dict[str, Any]],
+        active_nfzs: list[dict[str, Any]],
+        buf: float,
+        has_heavy_orders: bool,
+        has_mid_orders: bool,
+        ret_cache: dict[tuple[str, str], tuple[dict[str, Any] | None, int, float]],
+        leg_cache: dict[tuple[str, str, str, int], tuple[int, float]],
+        storm_at_order: dict[str, bool],
+        nfz_at_order: dict[str, bool],
+        hub_dist_cache: dict[tuple[str, str], float],
+        hub_charge_load: dict[str, int],
+        at_cur_hid: str | None,
+    ) -> tuple[float, int, float, list[dict[str, Any]]] | None:
+        """Exact permutation-TSP score-per-true-tick evaluator for a 1..4 order bundle.
+
+        Returns (bundle_rate, wait_chg_ticks, total_pts, best_seq) or None if infeasible.
+        """
+        n_ord = len(order_tuple)
+        if n_ord == 0:
+            return None
+        dclass = drone["drone_class"]
+        bat = float(drone["battery"])
+        max_bat = float(drone["max_battery"])
+        hid = hub["id"]
+        sx0 = float(drone["x"]) if eta_h == 0 else float(hub["x"])
+        sy0 = float(drone["y"]) if eta_h == 0 else float(hub["y"])
+        start_key = drone["id"] if eta_h == 0 else hid
+        total_w = sum(float(o["weight"]) for o in order_tuple)
+        arr_drop = max(0.0, self.delivery_radius - 2.0)
+        is_multi = n_ord >= 2
+        stay_bonus = self.stay_bonus_val if (at_cur_hid == hid) else 1.0
+        hub_powered = self._hub_powered_for_arrival(hub, eta_h)
+
+        perms = (order_tuple,) if n_ord == 1 else itertools.permutations(order_tuple)
+        best_rate = -1.0
+        best_res: tuple[float, int, float, list[dict[str, Any]]] | None = None
+        best_trip_bat = 1e9
+
+        for perm in perms:
+            outbound_move_ticks = 0
+            outbound_bat = 0.0
+            cur_w = total_w
+            prev_key = start_key
+            px, py = sx0, sy0
+            drop_offsets: list[int] = []
+
+            for idx, o in enumerate(perm):
+                oid = o["id"]
+                w_key = int(round(cur_w * 2.0))
+                lkey = (dclass, prev_key, oid, w_key)
+                cached = leg_cache.get(lkey)
+                if cached is None:
+                    cached = self._estimate_travel(
+                        px, py, o["x"], o["y"], drone, cur_w,
+                        wind_vx, wind_vy, storms, active_nfzs,
+                        arrival_radius=arr_drop,
+                    )
+                    leg_cache[lkey] = cached
+                leg_t, leg_b = cached
+                outbound_move_ticks += leg_t
+                drop_offsets.append(outbound_move_ticks + idx)
+                outbound_bat += leg_b + 0.3 * (STORM_BATTERY_MULT if storm_at_order[oid] else 1.0)
+                cur_w = max(0.0, cur_w - float(o["weight"]))
+                prev_key = oid
+                px, py = float(o["x"]), float(o["y"])
+
+            last_o = perm[-1]
+            last_oid = last_o["id"]
+            rkey = (dclass, last_oid)
+            ret_info = ret_cache.get(rkey)
+            if ret_info is None:
+                # Use max_battery proxy so return-hub planning is class-invariant and cacheable
+                proxy_d = {
+                    "id": drone["id"],
+                    "drone_class": dclass,
+                    "max_speed": drone["max_speed"],
+                    "battery": max_bat,
+                }
+                ret_info = self._best_return_hub(
+                    float(last_o["x"]), float(last_o["y"]), proxy_d, 0.0, hubs,
+                    wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
+                )
+                ret_cache[rkey] = ret_info
+            end_hub, ret_eta, ret_bat = ret_info
+
+            deliv_end0 = tick + eta_h + 1 + drop_offsets[-1]
+            endgame_hover = False
+            tail_req = ret_bat + buf
+            if (
+                deliv_end0 >= self.max_ticks - self.endgame_win
+                and not nfz_at_order[last_oid]
+                and not storm_at_order[last_oid]
+            ):
+                rem_after0 = max(0, self.max_ticks - (deliv_end0 + 1))
+                hov_req = rem_after0 * HOVER_DRAIN * STORM_BATTERY_MULT + 6.5
+                if hov_req < tail_req:
+                    tail_req = hov_req
+                    endgame_hover = True
+
+            needed_at_hub = outbound_bat + tail_req
+            rem_bat_at_hub = bat - bat_h
+            if rem_bat_at_hub < needed_at_hub:
+                if (not hub_powered) or max_bat < needed_at_hub:
+                    continue
+                wait_chg_ticks = math.ceil((needed_at_hub - rem_bat_at_hub) / self.charge_rate)
+            else:
+                wait_chg_ticks = 0
+
+            load_t = tick + eta_h + wait_chg_ticks
+            total_pts = 0.0
+            feasible = True
+            for o, off in zip(perm, drop_offsets):
+                d_tick = load_t + 1 + off
+                if d_tick > int(o["expire_tick"]) or d_tick >= self.max_ticks:
+                    feasible = False
+                    break
+                sc_o = _expected_order_score(o, load_t, d_tick)
+                if sc_o <= 0.0:
+                    feasible = False
+                    break
+                d_ho = hub_dist_cache[(hid, o["id"])]
+                eff_o = self.eff_work_w * (float(o["weight"]) + 2.0) * d_ho
+                fit = self._class_fit_multiplier(dclass, o, has_heavy_orders, has_mid_orders)
+                if dclass == "HEAVY" and is_multi:
+                    fit = max(fit, 1.15)
+                slack_left = max(1, int(o["deadline_tick"]) - tick)
+                urg_boost = 1.0 + (self.urg_boost_val if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
+                total_pts += (sc_o + eff_o) * fit * urg_boost
+
+            if not feasible:
+                continue
+
+            chain_bonus = (
+                1.12
+                if (end_hub is not None and end_hub.get("waiting_orders", 0) > 0 and ret_eta <= 8)
+                else 1.0
+            )
+            eff_pts = total_pts * chain_bonus * stay_bonus
+            ret_t_eff = 0 if endgame_hover else ret_eta
+            ret_b_eff = 0.0 if endgame_hover else ret_bat
+            trip_bat = bat_h + outbound_bat + ret_b_eff
+            true_ticks = (
+                eta_h
+                + wait_chg_ticks
+                + (1 + n_ord)
+                + outbound_move_ticks
+                + ret_t_eff
+                + (trip_bat / self.charge_rate) * self.alpha_bat
+            )
+            bundle_rate = (eff_pts / max(1.0, true_ticks)) * (1.0 + self.bundle_synergy * (n_ord - 1))
+            if bundle_rate > best_rate + EPS or (
+                abs(bundle_rate - best_rate) <= EPS and trip_bat < best_trip_bat
+            ):
+                best_rate = bundle_rate
+                best_trip_bat = trip_bat
+                best_res = (bundle_rate, wait_chg_ticks, eff_pts, list(perm))
+
+        return best_res
+
     # ------------------------------------------------------------------
     # Main Decision Loop
     # ------------------------------------------------------------------
@@ -1401,9 +1585,9 @@ class SkyFleetController:
                 )
 
         # --------------------------------------------------------------
-        # Phase 3 & 4 Unified: Charging-Time-Aware Global Auction
-        # Docked-ready, docked-charging (1-4t), and airborne-empty drones compete globally
-        # on end-to-end score per total tick (seek + charge + load + drop).
+        # Phase 3 & 4 Unified: Pre-Auction Multi-Order VRP Bundle Auction
+        # Enumerate 1..4 order corridor bundles per (drone, hub) scored by exact
+        # score-per-true-tick, then run a unified global auction over all bids.
         # --------------------------------------------------------------
         orders_by_hub: dict[str, list[dict[str, Any]]] = {h["id"]: [] for h in hubs}
         for o in available_orders:
@@ -1419,121 +1603,292 @@ class SkyFleetController:
         ]
         drone_by_id = {d["id"]: d for d in drones}
 
-        auction_edges: list[tuple[float, str, str, str, int]] = []
+        # Per-tick caches for fast exact VRP evaluation
+        storm_at_order: dict[str, bool] = {
+            o["id"]: in_storm(o["x"], o["y"], storms) for o in available_orders
+        }
+        nfz_at_order: dict[str, bool] = {
+            o["id"]: in_nfz(o["x"], o["y"], active_nfzs) for o in available_orders
+        }
+        hub_dist_cache: dict[tuple[str, str], float] = {}
+        hub_vec_cache: dict[tuple[str, str], tuple[float, float]] = {}
+        for o in available_orders:
+            h_o = hub_map.get(o["hub_id"])
+            if h_o is not None:
+                d_ho = distance(h_o["x"], h_o["y"], o["x"], o["y"])
+                hub_dist_cache[(h_o["id"], o["id"])] = d_ho
+                if d_ho > EPS:
+                    hub_vec_cache[(h_o["id"], o["id"])] = (
+                        (float(o["x"]) - float(h_o["x"])) / d_ho,
+                        (float(o["y"]) - float(h_o["y"])) / d_ho,
+                    )
+                else:
+                    hub_vec_cache[(h_o["id"], o["id"])] = (0.0, 0.0)
+        ret_cache: dict[tuple[str, str], tuple[dict[str, Any] | None, int, float]] = {}
+        leg_cache: dict[tuple[str, str, str, int], tuple[int, float]] = {}
+
+        # Each bid: (bundle_rate, did, oids_tuple, hid, wait_chg_ticks, seq)
+        auction_bids: list[tuple[float, str, tuple[str, ...], str, int, list[dict[str, Any]]]] = []
+
         for drone in free_drones:
             did = drone["id"]
             max_payload = float(drone["max_payload"])
             bat = float(drone["battery"])
-            max_bat = float(drone["max_battery"])
             buf = self._safety_buffer(drone, wind_vx, wind_vy)
             dclass = drone["drone_class"]
             at_cur_h = docked_hub(drone)
             at_cur_hid = at_cur_h["id"] if at_cur_h is not None else None
+            k_top = 14 if dclass in ("HEAVY", "RUNNER") else 8
 
-            hub_travel: dict[str, tuple[int, float]] = {}
             for h in hubs:
-                if h["id"] == at_cur_hid:
-                    hub_travel[h["id"]] = (0, 0.0)
+                hid = h["id"]
+                h_orders = [
+                    o for o in orders_by_hub.get(hid, [])
+                    if o["id"] not in claimed_orders and float(o["weight"]) <= max_payload - EPS
+                ]
+                if not h_orders:
+                    continue
+                if hid == at_cur_hid:
+                    eta_h, bat_h = 0, 0.0
                 else:
-                    hub_travel[h["id"]] = self._estimate_travel(
+                    eta_h, bat_h = self._estimate_travel(
                         float(drone["x"]), float(drone["y"]), h["x"], h["y"],
                         drone, 0.0, wind_vx, wind_vy, storms, active_nfzs,
                         arrival_radius=max(0.0, self.hub_dock_radius - 2.0),
                     )
-
-            for o in available_orders:
-                if o["id"] in claimed_orders or float(o["weight"]) > max_payload - EPS:
-                    continue
-                hid = o["hub_id"]
-                h = hub_map.get(hid)
-                if h is None:
-                    continue
-                eta_h, bat_h = hub_travel[hid]
-                if eta_h > 0 and bat < bat_h + buf * 0.75:
-                    continue
-
-                sx_o = float(drone["x"]) if eta_h == 0 else float(h["x"])
-                sy_o = float(drone["y"]) if eta_h == 0 else float(h["y"])
-                eta_drop, bat_drop = self._estimate_travel(
-                    sx_o, sy_o, o["x"], o["y"],
-                    drone, float(o["weight"]), wind_vx, wind_vy, storms, active_nfzs,
-                    arrival_radius=max(0.0, self.delivery_radius - 2.0),
-                )
-                ret_hub, ret_eta, ret_bat = self._best_return_hub(
-                    float(o["x"]), float(o["y"]), drone, 0.0, hubs,
-                    wind_vx, wind_vy, storms, active_nfzs, hub_charge_load, require_power=True,
-                )
-                est_deliv0 = tick + eta_h + 1 + eta_drop
-                tail_req = ret_bat + buf
-                if est_deliv0 >= self.max_ticks - self.endgame_win and not in_nfz(o["x"], o["y"], active_nfzs) and not in_storm(o["x"], o["y"], storms):
-                    rem_after0 = max(0, self.max_ticks - (est_deliv0 + 1))
-                    tail_req = min(tail_req, rem_after0 * HOVER_DRAIN * STORM_BATTERY_MULT + 6.5)
-
-                needed_at_hub = bat_drop + 0.5 + tail_req
-                rem_bat_at_hub = bat - bat_h
-                charge_ticks = 0
-                if rem_bat_at_hub < needed_at_hub:
-                    if not self._hub_powered_for_arrival(h, eta_h):
+                    if bat < bat_h + buf * 0.75:
                         continue
-                    if max_bat < needed_at_hub:
-                        continue
-                    charge_ticks = math.ceil((needed_at_hub - rem_bat_at_hub) / self.charge_rate)
 
-                load_t = tick + eta_h + charge_ticks
-                deliver_t = load_t + 1 + eta_drop
-                if deliver_t >= self.max_ticks:
+                # 1. Evaluate all 1-order bundles at this hub
+                singles: list[tuple[float, dict[str, Any]]] = []
+                for o in h_orders:
+                    res = self._evaluate_bundle(
+                        drone, h, (o,), eta_h, bat_h, tick, hubs,
+                        wind_vx, wind_vy, storms, active_nfzs, buf,
+                        has_heavy_orders, has_mid_orders,
+                        ret_cache, leg_cache, storm_at_order, nfz_at_order,
+                        hub_dist_cache, hub_charge_load, at_cur_hid,
+                    )
+                    if res is not None:
+                        rate, chg_t, _, seq = res
+                        singles.append((rate, o))
+                        auction_bids.append((rate, did, (o["id"],), hid, chg_t, seq))
+
+                if len(singles) < 2:
                     continue
-                sc = _expected_order_score(o, load_t, deliver_t)
-                if sc <= 0.0:
-                    continue
 
-                fit = self._class_fit_multiplier(dclass, o, has_heavy_orders, has_mid_orders)
-                slack_left = max(1, int(o["deadline_tick"]) - tick)
-                urg_boost = 1.0 + (self.urg_boost_val if slack_left <= 25 and o["priority"] != "STANDARD" else 0.0)
-                chain_bonus = 1.12 if (ret_hub is not None and ret_hub.get("waiting_orders", 0) > 0 and ret_eta <= 8) else 1.0
-                stay_bonus = self.stay_bonus_val if (at_cur_hid == hid) else 1.0
-                rw = 1.0 if eta_h == 0 else self.seek_ret_w
-                total_t = max(2.0, eta_h + charge_ticks + 1 + eta_drop + rw * ret_eta)
-                metric = (sc * fit * urg_boost * chain_bonus * stay_bonus) / (total_t + self.bat_weight * (bat_h + bat_drop + rw * ret_bat))
-                auction_edges.append((metric, did, o["id"], hid, charge_ticks))
+                singles.sort(key=lambda x: (-x[0], x[1]["id"]))
+                top_singles = singles[:k_top]
+                top_orders = [x[1] for x in top_singles]
+                single_rate = {o["id"]: r for r, o in top_singles}
 
-        auction_edges.sort(key=lambda item: (-item[0], item[1], item[2]))
-        for _, did, oid, hid, chg_t in auction_edges:
-            if did in actions_by_drone or oid in claimed_orders:
+                # 2. Generate top 2-order corridor pairs
+                pair_cands: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+                n_top = len(top_orders)
+                for i in range(n_top):
+                    oi = top_orders[i]
+                    wi = float(oi["weight"])
+                    vi = hub_vec_cache[(hid, oi["id"])]
+                    di = hub_dist_cache[(hid, oi["id"])]
+                    ri = single_rate[oi["id"]]
+                    for j in range(i + 1, n_top):
+                        oj = top_orders[j]
+                        if wi + float(oj["weight"]) > max_payload - EPS:
+                            continue
+                        vj = hub_vec_cache[(hid, oj["id"])]
+                        d_ij = distance(oi["x"], oi["y"], oj["x"], oj["y"])
+                        cos_ij = vi[0] * vj[0] + vi[1] * vj[1]
+                        if cos_ij < self.bundle_corridor_cos and d_ij > 320.0:
+                            continue
+                        dj = hub_dist_cache[(hid, oj["id"])]
+                        q_score = (ri + single_rate[oj["id"]]) / (1.0 + d_ij / max(120.0, di + dj))
+                        pair_cands.append((q_score, oi, oj))
+
+                pair_cands.sort(key=lambda x: (-x[0], x[1]["id"], x[2]["id"]))
+                good_pairs: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+                for _, oi, oj in pair_cands[: self.bundle_pair_max]:
+                    res = self._evaluate_bundle(
+                        drone, h, (oi, oj), eta_h, bat_h, tick, hubs,
+                        wind_vx, wind_vy, storms, active_nfzs, buf,
+                        has_heavy_orders, has_mid_orders,
+                        ret_cache, leg_cache, storm_at_order, nfz_at_order,
+                        hub_dist_cache, hub_charge_load, at_cur_hid,
+                    )
+                    if res is not None:
+                        rate, chg_t, _, seq = res
+                        oids_t = tuple(bo["id"] for bo in seq)
+                        auction_bids.append((rate, did, oids_t, hid, chg_t, seq))
+                        good_pairs.append((rate, oi, oj))
+
+                # 3. For HEAVY and RUNNER: extend top 2-order pairs into 3-order chains
+                if dclass in ("HEAVY", "RUNNER") and good_pairs:
+                    good_pairs.sort(key=lambda x: (-x[0], x[1]["id"], x[2]["id"]))
+                    seen_triples: set[frozenset[str]] = set()
+                    triple_cands: list[tuple[float, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+                    for p_rate, o1, o2 in good_pairs[:8]:
+                        w12 = float(o1["weight"]) + float(o2["weight"])
+                        exts: list[tuple[float, dict[str, Any]]] = []
+                        for o3 in top_orders:
+                            if o3["id"] == o1["id"] or o3["id"] == o2["id"]:
+                                continue
+                            if w12 + float(o3["weight"]) > max_payload - EPS:
+                                continue
+                            d3 = min(
+                                distance(o3["x"], o3["y"], o1["x"], o1["y"]),
+                                distance(o3["x"], o3["y"], o2["x"], o2["y"]),
+                            )
+                            if d3 > 380.0:
+                                continue
+                            exts.append((single_rate[o3["id"]] / (1.0 + d3 / 250.0), o3))
+                        exts.sort(key=lambda x: (-x[0], x[1]["id"]))
+                        for ext_s, o3 in exts[:3]:
+                            fkey = frozenset((o1["id"], o2["id"], o3["id"]))
+                            if fkey not in seen_triples:
+                                seen_triples.add(fkey)
+                                triple_cands.append((p_rate + ext_s, o1, o2, o3))
+
+                    triple_cands.sort(key=lambda x: (-x[0], x[1]["id"], x[2]["id"], x[3]["id"]))
+                    good_triples: list[tuple[float, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+                    for _, o1, o2, o3 in triple_cands[: self.bundle_triple_max]:
+                        res = self._evaluate_bundle(
+                            drone, h, (o1, o2, o3), eta_h, bat_h, tick, hubs,
+                            wind_vx, wind_vy, storms, active_nfzs, buf,
+                            has_heavy_orders, has_mid_orders,
+                            ret_cache, leg_cache, storm_at_order, nfz_at_order,
+                            hub_dist_cache, hub_charge_load, at_cur_hid,
+                        )
+                        if res is not None:
+                            rate, chg_t, _, seq = res
+                            oids_t = tuple(bo["id"] for bo in seq)
+                            auction_bids.append((rate, did, oids_t, hid, chg_t, seq))
+                            good_triples.append((rate, o1, o2, o3))
+
+                    # 4. For HEAVY: extend top 3-order chains into 4-order chains
+                    if dclass == "HEAVY" and good_triples:
+                        good_triples.sort(key=lambda x: (-x[0], x[1]["id"], x[2]["id"], x[3]["id"]))
+                        seen_quads: set[frozenset[str]] = set()
+                        quad_cands: list[tuple[float, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+                        for t_rate, o1, o2, o3 in good_triples[:4]:
+                            w123 = float(o1["weight"]) + float(o2["weight"]) + float(o3["weight"])
+                            exts4: list[tuple[float, dict[str, Any]]] = []
+                            for o4 in top_orders:
+                                if o4["id"] in (o1["id"], o2["id"], o3["id"]):
+                                    continue
+                                if w123 + float(o4["weight"]) > max_payload - EPS:
+                                    continue
+                                d4 = min(
+                                    distance(o4["x"], o4["y"], o1["x"], o1["y"]),
+                                    distance(o4["x"], o4["y"], o2["x"], o2["y"]),
+                                    distance(o4["x"], o4["y"], o3["x"], o3["y"]),
+                                )
+                                if d4 > 380.0:
+                                    continue
+                                exts4.append((single_rate[o4["id"]] / (1.0 + d4 / 250.0), o4))
+                            exts4.sort(key=lambda x: (-x[0], x[1]["id"]))
+                            for ext_s, o4 in exts4[:2]:
+                                fkey = frozenset((o1["id"], o2["id"], o3["id"], o4["id"]))
+                                if fkey not in seen_quads:
+                                    seen_quads.add(fkey)
+                                    quad_cands.append((t_rate + ext_s, o1, o2, o3, o4))
+
+                        quad_cands.sort(key=lambda x: (-x[0], x[1]["id"], x[2]["id"], x[3]["id"], x[4]["id"]))
+                        for _, o1, o2, o3, o4 in quad_cands[: self.bundle_quad_max]:
+                            res = self._evaluate_bundle(
+                                drone, h, (o1, o2, o3, o4), eta_h, bat_h, tick, hubs,
+                                wind_vx, wind_vy, storms, active_nfzs, buf,
+                                has_heavy_orders, has_mid_orders,
+                                ret_cache, leg_cache, storm_at_order, nfz_at_order,
+                                hub_dist_cache, hub_charge_load, at_cur_hid,
+                            )
+                            if res is not None:
+                                rate, chg_t, _, seq = res
+                                oids_t = tuple(bo["id"] for bo in seq)
+                                auction_bids.append((rate, did, oids_t, hid, chg_t, seq))
+
+        # Unified Global Auction over ALL (drone, bundle) bids
+        auction_bids.sort(key=lambda item: (-item[0], item[1], item[2]))
+        for _, did, oids_t, hid, chg_t, seq in auction_bids:
+            if did in actions_by_drone:
+                continue
+            if any(oid in claimed_orders for oid in oids_t):
                 continue
             drone = drone_by_id[did]
             h = hub_map[hid]
             at_h = docked_hub(drone)
             if at_h is not None and at_h["id"] == hid:
                 if chg_t == 0:
-                    buf = self._safety_buffer(drone, wind_vx, wind_vy)
-                    local = [o for o in orders_by_hub.get(hid, []) if o["id"] not in claimed_orders]
-                    seed_o = order_map.get(oid)
-                    if seed_o is None or seed_o["id"] in claimed_orders:
-                        continue
-                    batch, _, _, _ = self._build_hub_batch(
-                        drone, at_h, local, tick, hubs, wind_vx, wind_vy, storms, active_nfzs, buf,
-                        seed_order=seed_o, has_heavy_orders=has_heavy_orders, has_mid_orders=has_mid_orders,
-                    )
-                    if batch:
-                        for bo in batch:
-                            claimed_orders.add(bo["id"])
-                        actions_by_drone[did] = {
-                            "type": "LOAD",
-                            "drone_id": did,
-                            "hub_id": hid,
-                            "order_ids": [bo["id"] for bo in batch],
-                            "debug_label": f"ld{len(batch)}_{batch[0]['priority'][:3]}",
-                        }
+                    final_seq = list(seq)
+                    if self.post_win_fill:
+                        max_p_d = float(drone["max_payload"])
+                        max_b_len = 4 if drone["drone_class"] == "HEAVY" else (3 if drone["drone_class"] == "RUNNER" else 2)
+                        cur_w_b = sum(float(bo["weight"]) for bo in final_seq)
+                        buf_d = self._safety_buffer(drone, wind_vx, wind_vy)
+                        cur_res = self._evaluate_bundle(
+                            drone, h, tuple(final_seq), 0, 0.0, tick, hubs,
+                            wind_vx, wind_vy, storms, active_nfzs, buf_d,
+                            has_heavy_orders, has_mid_orders,
+                            ret_cache, leg_cache, storm_at_order, nfz_at_order,
+                            hub_dist_cache, hub_charge_load, hid,
+                        )
+                        while cur_res is not None and len(final_seq) < max_b_len:
+                            cur_ids = {bo["id"] for bo in final_seq}
+                            base_pts = cur_res[2]
+                            best_ext_seq = None
+                            best_ext_res = None
+                            best_ext_gain = 0.0
+                            for o_ext in orders_by_hub.get(hid, []):
+                                if o_ext["id"] in claimed_orders or o_ext["id"] in cur_ids:
+                                    continue
+                                if cur_w_b + float(o_ext["weight"]) > max_p_d - EPS:
+                                    continue
+                                if min(distance(o_ext["x"], o_ext["y"], bo["x"], bo["y"]) for bo in final_seq) > 420.0:
+                                    continue
+                                trial_res = self._evaluate_bundle(
+                                    drone, h, tuple(final_seq) + (o_ext,), 0, 0.0, tick, hubs,
+                                    wind_vx, wind_vy, storms, active_nfzs, buf_d,
+                                    has_heavy_orders, has_mid_orders,
+                                    ret_cache, leg_cache, storm_at_order, nfz_at_order,
+                                    hub_dist_cache, hub_charge_load, hid,
+                                )
+                                if trial_res is None or trial_res[1] > 0:
+                                    continue
+                                # Accept if total pts strictly increases and rate stays >= 0.72 * current rate
+                                gain = trial_res[2] - base_pts
+                                if gain > best_ext_gain and trial_res[0] >= self.post_win_rate_floor * cur_res[0]:
+                                    best_ext_gain = gain
+                                    best_ext_seq = trial_res[3]
+                                    best_ext_res = trial_res
+                            if best_ext_seq is None:
+                                break
+                            final_seq = best_ext_seq
+                            cur_res = best_ext_res
+                            cur_w_b = sum(float(bo["weight"]) for bo in final_seq)
+
+                    final_oids = [bo["id"] for bo in final_seq]
+                    for oid in final_oids:
+                        claimed_orders.add(oid)
+                    actions_by_drone[did] = {
+                        "type": "LOAD",
+                        "drone_id": did,
+                        "hub_id": hid,
+                        "order_ids": final_oids,
+                        "debug_label": f"ld{len(final_oids)}_{final_seq[0]['priority'][:3]}",
+                    }
                 else:
                     if self._hub_powered_for_arrival(h, 0) and float(drone["battery"]) < float(drone["max_battery"]) - EPS:
-                        # Reserve order if drone is nearly ready (<=4 charge ticks) so distant drones don't fly empty to steal it!
                         if chg_t <= self.reserve_chg_ticks:
-                            claimed_orders.add(oid)
+                            for oid in oids_t:
+                                claimed_orders.add(oid)
                         hub_charge_load[hid] += 1
-                        actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": hid, "debug_label": "chg_ord"}
+                        actions_by_drone[did] = {
+                            "type": "CHARGE",
+                            "drone_id": did,
+                            "hub_id": hid,
+                            "debug_label": f"chg_b{len(oids_t)}",
+                        }
             else:
-                claimed_orders.add(oid)
+                for oid in oids_t:
+                    claimed_orders.add(oid)
                 issue_move_or_rtb(
                     drone, float(h["x"]), float(h["y"]),
                     label=f"seek_{hid}",
@@ -1872,7 +2227,23 @@ class SkyFleetController:
                         h["id"],
                     ),
                 )
-                if intended_h is None or best_emg_h["id"] != intended_h["id"]:
+                _, min_emg_req = self._safe_rtb_battery(
+                    float(drone["x"]), float(drone["y"]), best_emg_h, drone, pay_w,
+                    wind_vx, wind_vy, storms, active_nfzs,
+                )
+                rem_t_emg = max(0, self.max_ticks - tick)
+                hov_drain_now = HOVER_DRAIN * (STORM_BATTERY_MULT if in_storm(drone["x"], drone["y"], storms) else 1.0)
+                if (
+                    min_emg_req > bat_now - 0.5
+                    and not in_nfz(drone["x"], drone["y"], active_nfzs)
+                    and bat_now >= rem_t_emg * hov_drain_now + 0.5
+                ):
+                    actions_by_drone[did] = {
+                        "type": "IDLE",
+                        "drone_id": did,
+                        "debug_label": "emg_hov",
+                    }
+                elif intended_h is None or best_emg_h["id"] != intended_h["id"]:
                     rx, ry, _, _, _, _ = self._choose_safe_move(
                         drone, float(best_emg_h["x"]), float(best_emg_h["y"]), tick,
                         wind_vx, wind_vy, storms, no_fly_zones,
